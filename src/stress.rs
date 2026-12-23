@@ -30,6 +30,28 @@ const STALL_LIMIT: Duration = Duration::from_secs(30);
 const KILL_RUN: Duration = Duration::from_secs(40);
 const POLL: Duration = Duration::from_millis(20);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// As fast as possible, without failures.
+    Speed,
+    /// Kill validators at random.
+    Kill,
+    /// Keep Validator_B offline for this long.
+    Outage(Duration),
+}
+
+impl Mode {
+    /// How long sending is spread over, if it is.
+    fn sending_time(self) -> Option<Duration> {
+        match self {
+            Mode::Speed => None,
+            Mode::Kill => Some(KILL_RUN),
+            // Goes on after the return, to see it take part again.
+            Mode::Outage(outage) => Some(outage + Duration::from_secs(15)),
+        }
+    }
+}
+
 pub struct Setup {
     pub validators: ValidatorSet,
     pub peers: Vec<Peer>,
@@ -122,10 +144,10 @@ fn block_file(dir: &Path, height: usize) -> PathBuf {
     dir.join(format!("block_{height}.json"))
 }
 
-pub fn run(setup: &Setup, trades: usize, kill: bool) -> Result<(), Box<dyn Error>> {
+pub fn run(setup: &Setup, trades: usize, mode: Mode) -> Result<(), Box<dyn Error>> {
     let dir = std::env::current_dir()?.join("stress").join(Uuid::new_v4().to_string());
     fs::create_dir_all(&dir)?;
-    println!("{trades} trades, random kills: {kill}, data in {}", dir.display());
+    println!("{trades} trades, mode: {mode:?}, data in {}", dir.display());
 
     let mut processes = Vec::new();
     let mut chains = Vec::new();
@@ -151,6 +173,7 @@ pub fn run(setup: &Setup, trades: usize, kill: bool) -> Result<(), Box<dyn Error
     let mut recoveries = Vec::new();
     let mut kills = 0;
     let mut full_stops = 0;
+    let mut outage_report = None;
 
     let result = thread::scope(|scope| -> Result<Duration, Box<dyn Error>> {
         for sender in 0..SENDERS {
@@ -161,8 +184,8 @@ pub fn run(setup: &Setup, trades: usize, kill: bool) -> Result<(), Box<dyn Error
                     if number >= trades {
                         break;
                     }
-                    if kill {
-                        let due = KILL_RUN.mul_f64(number as f64 / trades as f64);
+                    if let Some(time) = mode.sending_time() {
+                        let due = time.mul_f64(number as f64 / trades as f64);
                         thread::sleep(due.saturating_sub(start.elapsed()));
                     }
                     let tx = (setup.new_trade)(number as u64 + 1);
@@ -175,7 +198,10 @@ pub fn run(setup: &Setup, trades: usize, kill: bool) -> Result<(), Box<dyn Error
         }
 
         let outcome = (|| {
-            if kill {
+            if let Mode::Outage(outage) = mode {
+                outage_report = Some(take_offline(&mut processes[1], &mut chains, 1, setup, outage)?);
+            }
+            if mode == Mode::Kill {
                 while sending.load(Ordering::Relaxed) > 0 {
                     thread::sleep(random_ms(100, 600));
                     kills += 1;
@@ -243,7 +269,7 @@ pub fn run(setup: &Setup, trades: usize, kill: bool) -> Result<(), Box<dyn Error
     println!("  identical chains:  {identical} ({} blocks)", chains[0].hashes.len());
     println!("  left pending:      {left_pending}");
     let seconds = elapsed.as_secs_f64();
-    if kill {
+    if mode != Mode::Speed {
         // The sending rate was limited, so trades/s would mean nothing.
         println!("  time:              {seconds:.1} s");
     } else {
@@ -251,6 +277,18 @@ pub fn run(setup: &Setup, trades: usize, kill: bool) -> Result<(), Box<dyn Error
     }
     println!("  peak RAM:          {:.1} MB per validator", ram as f64 / 1024.0);
     println!("  disk:              {:.1} MB per validator ({} bytes per trade)", disk as f64 / 1e6, disk / trades.max(1) as u64);
+    let mut led_again = true;
+    if let Some(report) = outage_report {
+        let log = fs::read(dir.join(format!("{}.log", processes[1].id)))?;
+        let log = String::from_utf8_lossy(&log[report.log_length..]).into_owned();
+        let turns = log.matches("leading round 0:").count();
+        led_again = turns > 0;
+        println!("  offline for:       {:.0} s", report.offline.as_secs_f64());
+        println!("  own pending:       {} trade(s) when it went down", report.pending);
+        println!("  missed blocks:     {}", report.missed_blocks);
+        println!("  recovery time:     {:.2} s", report.recovery.as_secs_f64());
+        println!("  led after return:  {turns} block(s)");
+    }
     if !recoveries.is_empty() {
         recoveries.sort();
         println!("  kills:             {kills} ({full_stops} of them all validators at once)");
@@ -262,7 +300,8 @@ pub fn run(setup: &Setup, trades: usize, kill: bool) -> Result<(), Box<dyn Error
     }
 
     drop(processes);
-    if accepted.len() == trades && lost == 0 && duplicates == 0 && identical && left_pending == 0 {
+    let complete = accepted.len() == trades && lost == 0 && duplicates == 0;
+    if complete && identical && left_pending == 0 && led_again {
         fs::remove_dir_all(&dir)?;
         println!("PASSED");
         Ok(())
@@ -295,6 +334,44 @@ fn send_until_accepted(
         }
     }
     false
+}
+
+struct OutageReport {
+    offline: Duration,
+    pending: usize,
+    missed_blocks: usize,
+    recovery: Duration,
+    /// Size of its log on return, to tell what it did afterwards.
+    log_length: usize,
+}
+
+fn take_offline(
+    process: &mut Process,
+    chains: &mut [ChainReader],
+    index: usize,
+    setup: &Setup,
+    outage: Duration,
+) -> Result<OutageReport, Box<dyn Error>> {
+    thread::sleep(Duration::from_secs(2));
+    process.kill();
+    let start = Instant::now();
+    chains[index].update()?;
+    let blocks_before = chains[index].hashes.len();
+    let pending = fs::read_dir(chains[index].dir.join("pending"))?.count();
+    thread::sleep(outage);
+
+    let log = process.dir.join(format!("{}.log", process.id));
+    let log_length = fs::metadata(log)?.len() as usize;
+    let offline = start.elapsed();
+    let recovery = recover(process, chains, index, &setup.peers[index])?;
+    let blocks_now = chains.iter().map(|c| c.hashes.len()).max().unwrap_or(0);
+    Ok(OutageReport {
+        offline,
+        pending,
+        missed_blocks: blocks_now - blocks_before,
+        recovery,
+        log_length,
+    })
 }
 
 // Restarts a validator and returns how long it takes to answer connections and

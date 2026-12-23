@@ -2,7 +2,7 @@
 //! leader. The state lock is never held while waiting for the network.
 
 use std::fmt::Display;
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -189,7 +189,8 @@ impl Shared {
 
     fn log(&self, text: impl Display) {
         if self.config.log {
-            println!("[{}] {text}", self.key.public_key_id);
+            // `println!` would crash the validator if the log is on a full disk.
+            let _ = writeln!(io::stdout(), "[{}] {text}", self.key.public_key_id);
         }
     }
 
@@ -590,9 +591,117 @@ mod tests {
         tx
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum LinkState {
+        Up,
+        Down,
+        /// Requests arrive but the answers are lost.
+        LosesReplies,
+    }
+
+    /// A small proxy for each direction between two validators, so that
+    /// connections can fail while the validators keep running.
+    struct Links {
+        states: Arc<Mutex<[[LinkState; 4]; 4]>>,
+        addrs: Vec<Vec<SocketAddr>>,
+        stop: Arc<AtomicBool>,
+        threads: Vec<JoinHandle<()>>,
+    }
+
+    impl Links {
+        fn new(peers: &[Peer]) -> Self {
+            let states = Arc::new(Mutex::new([[LinkState::Up; 4]; 4]));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut threads = Vec::new();
+            let mut addrs = Vec::new();
+            for from in 0..4 {
+                let mut row = Vec::new();
+                for (to, peer) in peers.iter().enumerate() {
+                    let listener = TcpListener::bind((peer.addr.ip(), 0)).unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    row.push(listener.local_addr().unwrap());
+                    let (states, stop, target) = (states.clone(), stop.clone(), peer.addr);
+                    threads.push(thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let Ok((stream, _)) = listener.accept() else {
+                                thread::sleep(Duration::from_millis(2));
+                                continue;
+                            };
+                            let states = states.clone();
+                            thread::spawn(move || {
+                                let state = || states.lock().unwrap()[from][to];
+                                let _ = forward(&stream, target, state);
+                            });
+                        }
+                    }));
+                }
+                addrs.push(row);
+            }
+            Links {
+                states,
+                addrs,
+                stop,
+                threads,
+            }
+        }
+
+        fn set_all(&self, state: impl Fn(usize, usize) -> LinkState) {
+            let mut states = self.states.lock().unwrap();
+            for (from, row) in states.iter_mut().enumerate() {
+                for (to, link) in row.iter_mut().enumerate() {
+                    *link = state(from, to);
+                }
+            }
+        }
+
+        /// Validators can only reach others with the same group number.
+        fn split(&self, groups: [u8; 4]) {
+            self.set_all(|from, to| {
+                if groups[from] == groups[to] {
+                    LinkState::Up
+                } else {
+                    LinkState::Down
+                }
+            });
+        }
+
+        fn reconnect(&self) {
+            self.set_all(|_, _| LinkState::Up);
+        }
+    }
+
+    impl Drop for Links {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn forward(
+        stream: &TcpStream,
+        target: SocketAddr,
+        state: impl Fn() -> LinkState,
+    ) -> io::Result<()> {
+        stream.set_nonblocking(false)?;
+        network::set_timeouts(stream, TIMEOUT)?;
+        let message = network::receive(stream)?;
+        if state() == LinkState::Down {
+            return Ok(());
+        }
+        let reply = network::request(target, &message, TIMEOUT)?;
+        if state() == LinkState::Up {
+            network::send(stream, &reply)?;
+        }
+        Ok(())
+    }
+
     struct Cluster {
         nodes: [Option<Node>; 4],
         peers: Vec<Peer>,
+        // If set, validators reach each other only through these.
+        links: Option<Links>,
         dir: TestDir,
         submitted: Mutex<Vec<String>>,
     }
@@ -600,17 +709,21 @@ mod tests {
     impl Cluster {
         // Reserves four addresses and starts the given validators.
         fn start(running: &[usize]) -> Self {
-            Self::start_in(TestDir::new(), running)
+            Self::start_in(TestDir::new(), running, false)
         }
 
-        fn start_in(dir: TestDir, running: &[usize]) -> Self {
+        fn start_linked() -> Self {
+            Self::start_in(TestDir::new(), &[0, 1, 2, 3], true)
+        }
+
+        fn start_in(dir: TestDir, running: &[usize], linked: bool) -> Self {
             // Every test gets its own loopback address (Linux accepts all of
             // 127.0.0.0/8). On a shared one, another test could take over the
             // port of an offline validator and pose as it.
             let [a, b, c, ..] = *uuid::Uuid::new_v4().as_bytes();
             let ip = std::net::Ipv4Addr::new(127, a, b, c.clamp(1, 254));
             let listeners = IDS.map(|_| TcpListener::bind((ip, 0)).unwrap());
-            let peers = IDS
+            let peers: Vec<Peer> = IDS
                 .iter()
                 .zip(&listeners)
                 .map(|(id, listener)| Peer {
@@ -620,6 +733,7 @@ mod tests {
                 .collect();
             let mut cluster = Cluster {
                 nodes: [None, None, None, None],
+                links: linked.then(|| Links::new(&peers)),
                 peers,
                 dir,
                 submitted: Mutex::new(Vec::new()),
@@ -634,6 +748,11 @@ mod tests {
 
         fn start_node(&mut self, i: usize, listener: TcpListener) {
             let mut peers = self.peers.clone();
+            if let Some(links) = &self.links {
+                for (to, peer) in peers.iter_mut().enumerate() {
+                    peer.addr = links.addrs[i][to];
+                }
+            }
             peers.remove(i);
             let config = NodeConfig {
                 round_timeout: Duration::from_millis(500),
@@ -668,6 +787,40 @@ mod tests {
 
         fn running(&self) -> impl Iterator<Item = &Node> {
             self.nodes.iter().flatten()
+        }
+
+        fn links(&self) -> &Links {
+            self.links.as_ref().unwrap()
+        }
+
+        fn block_counts(&self) -> Vec<u64> {
+            self.running().map(Node::block_count).collect()
+        }
+
+        // Waits until every validator has the same chain, holding exactly the
+        // submitted trades.
+        fn wait_for_all_trades(&self) {
+            let mut expected = self.submitted.lock().unwrap().clone();
+            expected.sort();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let trades = |node: &Node| {
+                let state = node.shared.state();
+                let blocks = state.validator.chain.blocks_from(0, usize::MAX);
+                let mut ids: Vec<String> = blocks
+                    .iter()
+                    .flat_map(|b| &b.transactions)
+                    .map(|tx| tx.id.clone())
+                    .collect();
+                ids.sort();
+                ids
+            };
+            while self.running().any(|n| trades(n) != expected) {
+                let counts = self.block_counts();
+                assert!(Instant::now() < deadline, "trades missing, blocks: {counts:?}");
+                thread::sleep(POLL_INTERVAL);
+            }
+            self.wait_for(self.block_counts()[0]);
+            assert!(self.running().all(|n| n.shared.state().validator.mempool.size() == 0));
         }
 
         // Waits until all running nodes have exactly this many identical blocks.
@@ -791,7 +944,7 @@ mod tests {
         drop(v0);
 
         // V1 knows nothing of that block and has a trade of its own.
-        let mut cluster = Cluster::start_in(dir, &[1, 2, 3]);
+        let mut cluster = Cluster::start_in(dir, &[1, 2, 3], false);
         assert!(cluster.submit(1, &trade(2)).accepted);
         cluster.wait_for(2);
         cluster.restart(0);
@@ -851,5 +1004,61 @@ mod tests {
 
         cluster.send(0, &commit(&["V1", "V2", "V3"]));
         cluster.wait_for(1);
+    }
+
+    #[test]
+    fn even_split_stops_until_reconnected() {
+        let cluster = Cluster::start_linked();
+        assert!(cluster.submit(0, &trade(1)).accepted);
+        cluster.wait_for(1);
+
+        cluster.links().split([0, 0, 1, 1]);
+        // Each half gets its own trades, but neither has a majority.
+        for i in 0..4 {
+            assert!(cluster.submit(i, &trade(10 + i as u64)).accepted);
+        }
+        thread::sleep(Duration::from_millis(2500));
+        assert_eq!(cluster.block_counts(), [1, 1, 1, 1]);
+
+        cluster.links().reconnect();
+        cluster.wait_for_all_trades();
+    }
+
+    #[test]
+    fn isolated_leader_cannot_add_blocks_and_catches_up() {
+        let cluster = Cluster::start_linked();
+        // V0 leads block 0, but nobody can reach it and it can reach nobody.
+        cluster.links().split([0, 1, 1, 1]);
+        assert!(cluster.submit(0, &trade(1)).accepted);
+        for wh in 2..=7 {
+            assert!(cluster.submit(1, &trade(wh)).accepted);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while cluster.block_counts()[1..].iter().any(|c| *c < wh - 1) {
+                assert!(Instant::now() < deadline, "majority is stuck");
+                thread::sleep(POLL_INTERVAL);
+            }
+        }
+        assert_eq!(cluster.block_counts(), [0, 6, 6, 6]);
+
+        cluster.links().reconnect();
+        cluster.wait_for_all_trades();
+    }
+
+    #[test]
+    fn unreliable_connections_never_split_the_chain() {
+        let cluster = Cluster::start_linked();
+        for step in 0..60 {
+            let random = *uuid::Uuid::new_v4().as_bytes();
+            cluster.links().set_all(|from, to| match random[from * 4 + to] % 4 {
+                0 | 1 => LinkState::Up,
+                2 => LinkState::Down,
+                _ => LinkState::LosesReplies,
+            });
+            assert!(cluster.submit(step % 4, &trade(step as u64 + 1)).accepted);
+            thread::sleep(Duration::from_millis(60));
+        }
+        cluster.links().reconnect();
+        // Chains only grow, so equal chains now mean they never differed.
+        cluster.wait_for_all_trades();
     }
 }

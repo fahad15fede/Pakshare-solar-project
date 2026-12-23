@@ -44,17 +44,19 @@ impl Storage {
         self.dir.join(format!("block_{height}.json"))
     }
 
-    /// Saves a block, never replacing an existing one.
+    /// Saves a block, never replacing a different one.
     pub fn save(&self, block: &Block) -> Result<(), StorageError> {
         let path = self.block_path(block.height);
-        if path.try_exists().map_err(io_error(&path))? {
+        let json = serde_json::to_vec(block).expect("blocks always serialize to JSON");
+        // The same block may be there if an earlier save failed at the very end.
+        if path.try_exists().map_err(io_error(&path))?
+            && fs::read(&path).map_err(io_error(&path))? != json
+        {
             return Err(StorageError::InvalidFile {
                 path,
-                reason: "a block is already saved at this height".to_string(),
+                reason: "another block is already saved at this height".to_string(),
             });
         }
-
-        let json = serde_json::to_vec(block).expect("blocks always serialize to JSON");
         write_atomic(&path, &json)
     }
 
@@ -92,10 +94,17 @@ impl Storage {
 /// the new, never a half-written file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     let temp = path.with_extension("json.tmp");
-    let mut file = File::create(&temp).map_err(io_error(&temp))?;
-    file.write_all(data).map_err(io_error(&temp))?;
-    file.sync_all().map_err(io_error(&temp))?;
-    fs::rename(&temp, path).map_err(io_error(path))?;
+    let written = File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, path));
+    if let Err(source) = written {
+        // Do not let the remains take up space on a disk that may be full.
+        let _ = fs::remove_file(&temp);
+        return Err(io_error(path)(source));
+    }
 
     // Makes the rename itself survive a power loss.
     let dir = path.parent().unwrap_or(Path::new("."));

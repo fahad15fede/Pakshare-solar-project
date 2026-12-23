@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use consensus::ValidatorSet;
 use crypto::{MLDSA, PostQuantumSignature};
 use node::{Node, NodeConfig, Peer, submit_transaction};
+use stress::Mode;
 use transaction::Transaction;
 
 const BLOCKS_DIR: &str = "blocks";
@@ -33,10 +34,11 @@ const USAGE: &str = "Usage:
   Pakshare-solar                         run a demo with all four validators
   Pakshare-solar node <validator>        run one validator, e.g. Validator_A
   Pakshare-solar trade <Wh> [validator]  send a trade from Gateway_A to Gateway_B
-  Pakshare-solar stress <trades> [--kill]
+  Pakshare-solar stress <trades> [--kill | --outage <seconds>]
                                          send many trades to four processes and check
                                          that none are lost, optionally killing
-                                         validators at random";
+                                         validators at random or keeping
+                                         Validator_B offline";
 
 fn main() -> ExitCode {
     match run() {
@@ -58,8 +60,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         ["trade", energy_wh] => send_trade(energy_wh.parse()?, 0),
         ["trade", energy_wh, id] => send_trade(energy_wh.parse()?, validator_index(id)?),
-        ["stress", trades] => stress(trades.parse()?, false),
-        ["stress", trades, "--kill"] => stress(trades.parse()?, true),
+        ["stress", trades] => stress(trades.parse()?, Mode::Speed),
+        ["stress", trades, "--kill"] => stress(trades.parse()?, Mode::Kill),
+        ["stress", trades, "--outage", seconds] => {
+            let outage = Duration::from_secs(seconds.parse()?);
+            stress(trades.parse()?, Mode::Outage(outage))
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -123,14 +129,14 @@ fn start_node(index: usize) -> Result<Node, Box<dyn Error>> {
     Ok(node)
 }
 
-fn stress(trades: usize, kill: bool) -> Result<(), Box<dyn Error>> {
+fn stress(trades: usize, mode: Mode) -> Result<(), Box<dyn Error>> {
     let setup = stress::Setup {
         validators: validator_set()?,
         peers: (0..VALIDATORS.len()).map(peer).collect(),
         gateway: key(GATEWAYS[0]),
         new_trade,
     };
-    stress::run(&setup, trades, kill)
+    stress::run(&setup, trades, mode)
 }
 
 /// A trade from Gateway_A to Gateway_B, signed by both.

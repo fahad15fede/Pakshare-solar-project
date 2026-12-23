@@ -279,7 +279,7 @@ Known limits:
 
 ---
 
-## Phase 7 - Multiple Validator Testing (in progress)
+## Phase 7 - Multiple Validator Testing ✅
 
 **Goal:**\
 Run multiple validator nodes locally.
@@ -290,6 +290,9 @@ Test command (data goes to `stress/`, deleted if the run passes):
 ```
 cargo run --release -- stress 5000          # speed, no failures
 cargo run --release -- stress 5000 --kill   # random kills, killed leaders, all four at once
+cargo run --release -- stress 2000 --outage 180   # Validator_B offline for 3 minutes
+scripts/full_disk_test.sh                   # really full disks (Linux)
+cargo test                                  # includes network partitions
 ```
 
 It checks for lost and duplicate trades and identical chains, and measures recovery time, RAM, disk use and trades per second.
@@ -305,11 +308,11 @@ Results (development PC, placeholder signatures):
 
 RAM and disk are per validator. These are not benchmarks: all validators share one disk, and real ML-DSA signatures are much larger.
 
-Still to test:
+Reliability tests:
 
-- Validators cut off from each other while still running
-- Long outages with many missed blocks
-- A full disk
+- **Network partition:** a 2-2 split adds no blocks. In a 3-1 split only the majority continues. With randomly failing connections and lost replies the chains never differ. After reconnecting, all trades are committed and all chains are identical.
+- **Long outage:** Validator_B was offline for 3 minutes and missed 211 blocks. It caught up in 2.7 seconds and led 27 more blocks. No trades were lost.
+- **Full disk:** the validator refuses new trades with the reason, keeps already accepted ones, does not crash or damage files, and catches up once there is space.
 
 ---
 
@@ -407,10 +410,11 @@ Possible additions:
 - ✅ Rotating leader consensus
 - ✅ Validator networking
 - ✅ Pending trades saved to disk
+- ✅ Multiple validator testing
 
 ### Next
 
-- ➡️ **Phase 7:** Multiple validator testing (kill and recovery tests pass)
+- ➡️ **Phase 8:** Performance benchmarking
 
 ---
 
