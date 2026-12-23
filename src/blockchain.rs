@@ -44,7 +44,7 @@ impl Blockchain {
             storage,
         };
         for block in saved {
-            chain.check(&block).map_err(|e| StorageError::InvalidBlock {
+            chain.check(&block).map_err(|e| StorageError::InvalidFile {
                 path: chain.storage.block_path(block.height),
                 reason: e.to_string(),
             })?;
@@ -56,6 +56,13 @@ impl Blockchain {
     /// Number of blocks, which is also the height of the next block.
     pub fn block_count(&self) -> u64 {
         self.blocks.len() as u64
+    }
+
+    /// Up to `limit` blocks, starting at the given height.
+    pub fn blocks_from(&self, height: u64, limit: usize) -> &[Block] {
+        let start = usize::try_from(height).unwrap_or(usize::MAX).min(self.blocks.len());
+        let end = start.saturating_add(limit).min(self.blocks.len());
+        &self.blocks[start..end]
     }
 
     pub fn contains_transaction(&self, id: &str) -> bool {

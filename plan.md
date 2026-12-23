@@ -222,7 +222,7 @@ Leader rotation: `height % validator_count`
 
 Block approval: more than half of all validators (3 of 4).
 
-Implemented (simulated in one process):
+Implemented:
 
 - Buyer signature mandatory
 - Validator registry
@@ -235,33 +235,47 @@ Initial assumptions:
 
 - Trusted validators
 - No Byzantine handling initially
-- No offline handling: if a leader cannot propose a valid block, the chain waits
 
 ---
 
-## Phase 6 - Validator Networking
+## Phase 6 - Validator Networking ✅
 
 **Goal:**\
 Make validators communicate.
 
-Communication options:
+Transport: TCP with one JSON message per line. JSON is only for easy debugging and may be replaced by a binary format after benchmarking.
 
-- gRPC
-- TCP
-- Message passing
+Message structure:
+```
+Message
+├── type
+├── sender
+├── payload
+└── signature
+```
 
-Messages:
+Message types:
 
-- `TransactionMessage`
-- `BlockProposal`
-- `VoteMessage`
-- `SyncRequest`
+- `TRANSACTION`
+- `BLOCK_PROPOSAL` / `VOTE`
+- `BLOCK_COMMIT` (approved block with the signed votes that prove it)
+- `NEW_ROUND` / `PROMISE` (a replacement leader takes over)
+- `SYNC_REQUEST` / `SYNC_RESPONSE`
+- `ACK`
 
-Requirements carried over from Phase 5:
+Implemented:
 
-- Sign proposals and votes, and verify them on receipt
-- Let a validator that is behind fetch missing blocks
-- Handle an offline or stuck leader
+- Signed proposals and votes, verified on receipt
+- Block synchronization for validators that are behind
+- Offline leader: after a timeout (3 seconds), the next validator leads. Leader: `(height + round) % validator_count`
+- Votes are saved to disk before they are sent, and a replacement leader must repeat a block that may already be approved, so crashes cannot split the chain
+
+Known limits:
+
+- Pending trades are only in memory, so a trade can be lost if its validator crashes right after accepting it
+- Synced blocks are verified, but that they were approved is taken on the sender's word
+- 3 of 4 validators must be online
+- Validators listen on localhost only, because placeholder signatures can be forged
 
 ---
 
@@ -375,11 +389,12 @@ Possible additions:
 - ✅ Transaction validation + Mempool
 - ✅ Block system
 - ✅ Blockchain storage
-- ✅ Rotating leader consensus (simulated)
+- ✅ Rotating leader consensus
+- ✅ Validator networking
 
 ### Next
 
-- ➡️ **Phase 6:** Validator networking
+- ➡️ **Phase 7:** Multiple validator testing
 
 ---
 

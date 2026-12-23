@@ -3,20 +3,22 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
+
 use crate::block::Block;
 
 #[derive(Debug)]
 pub enum StorageError {
     Io { path: PathBuf, source: io::Error },
-    InvalidBlock { path: PathBuf, reason: String },
+    InvalidFile { path: PathBuf, reason: String },
 }
 
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::InvalidBlock { path, reason } => {
-                write!(f, "invalid block file {}: {reason}", path.display())
+            Self::InvalidFile { path, reason } => {
+                write!(f, "invalid file {}: {reason}", path.display())
             }
         }
     }
@@ -43,29 +45,17 @@ impl Storage {
     }
 
     /// Saves a block, never replacing an existing one.
-    ///
-    /// The data is flushed to a temporary file and then renamed, so losing
-    /// power midway cannot leave a half-written block file.
     pub fn save(&self, block: &Block) -> Result<(), StorageError> {
         let path = self.block_path(block.height);
         if path.try_exists().map_err(io_error(&path))? {
-            return Err(StorageError::InvalidBlock {
+            return Err(StorageError::InvalidFile {
                 path,
                 reason: "a block is already saved at this height".to_string(),
             });
         }
 
         let json = serde_json::to_vec(block).expect("blocks always serialize to JSON");
-        let temp = path.with_extension("json.tmp");
-        let mut file = File::create(&temp).map_err(io_error(&temp))?;
-        file.write_all(&json).map_err(io_error(&temp))?;
-        file.sync_all().map_err(io_error(&temp))?;
-        fs::rename(&temp, &path).map_err(io_error(&path))?;
-
-        // Makes the rename itself survive a power loss.
-        File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io_error(&self.dir))
+        write_atomic(&path, &json)
     }
 
     /// Loads all saved blocks in height order. Does not verify the chain.
@@ -86,7 +76,7 @@ impl Storage {
     fn load_block(&self, height: u64) -> Result<Block, StorageError> {
         let path = self.block_path(height);
         let json = fs::read(&path).map_err(io_error(&path))?;
-        let invalid = |reason| StorageError::InvalidBlock {
+        let invalid = |reason| StorageError::InvalidFile {
             path: path.clone(),
             reason,
         };
@@ -96,6 +86,35 @@ impl Storage {
         }
         Ok(block)
     }
+}
+
+/// Writes a file so that losing power midway leaves either the old contents or
+/// the new, never a half-written file.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), StorageError> {
+    let temp = path.with_extension("json.tmp");
+    let mut file = File::create(&temp).map_err(io_error(&temp))?;
+    file.write_all(data).map_err(io_error(&temp))?;
+    file.sync_all().map_err(io_error(&temp))?;
+    fs::rename(&temp, path).map_err(io_error(path))?;
+
+    // Makes the rename itself survive a power loss.
+    let dir = path.parent().unwrap_or(Path::new("."));
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io_error(dir))
+}
+
+/// Reads a JSON file, or returns None if it does not exist.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, StorageError> {
+    let json = match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result.map_err(io_error(path))?,
+    };
+    let value = serde_json::from_slice(&json).map_err(|e| StorageError::InvalidFile {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    Ok(Some(value))
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StorageError {

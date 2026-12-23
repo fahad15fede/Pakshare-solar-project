@@ -1,13 +1,25 @@
+//! Consensus rules and message contents. `Validator` applies the rules and
+//! `Node` carries the messages.
+//!
+//! Each height is decided in rounds, each with one leader. Round 0 belongs to
+//! the regular leader. If no block is approved in time, the next validator
+//! leads round 1, and so on.
+//!
+//! A replacement leader cannot know whether an earlier leader's block was
+//! already approved, so it first asks the others what they voted for
+//! (`NewRound`) and must propose that block again if there is one. Any two
+//! majorities share a validator, so an approved block is always found and two
+//! different blocks can never both be approved at one height. This is the
+//! Paxos algorithm. It handles crashed validators, not dishonest ones.
+
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 
 use crate::block::Block;
-use crate::blockchain::ChainError;
 use crate::crypto::MLDSA;
-use crate::storage::StorageError;
-use crate::transaction::Transaction;
-use crate::validator::{ProposalError, ValidationError, Validator};
+use crate::network::{Message, MessageType};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidatorSetError {
@@ -30,331 +42,187 @@ impl std::error::Error for ValidatorSetError {}
 /// the same list in the same order.
 #[derive(Debug, Clone)]
 pub struct ValidatorSet {
-    ids: Vec<String>,
+    keys: Vec<MLDSA>,
 }
 
 impl ValidatorSet {
-    pub fn new(ids: Vec<String>) -> Result<Self, ValidatorSetError> {
-        if ids.is_empty() {
+    pub fn new(keys: Vec<MLDSA>) -> Result<Self, ValidatorSetError> {
+        if keys.is_empty() {
             return Err(ValidatorSetError::Empty);
         }
         let mut seen = HashSet::new();
-        if let Some(id) = ids.iter().find(|id| !seen.insert(*id)) {
-            return Err(ValidatorSetError::Duplicate(id.clone()));
+        if let Some(key) = keys.iter().find(|k| !seen.insert(&k.public_key_id)) {
+            return Err(ValidatorSetError::Duplicate(key.public_key_id.clone()));
         }
-        Ok(ValidatorSet { ids })
+        Ok(ValidatorSet { keys })
     }
 
-    /// The validator allowed to propose the block at this height.
-    pub fn leader(&self, height: u64) -> &str {
-        &self.ids[self.leader_index(height)]
+    pub fn key(&self, id: &str) -> Option<&MLDSA> {
+        self.keys.iter().find(|k| k.public_key_id == id)
     }
 
-    fn leader_index(&self, height: u64) -> usize {
-        (height % self.ids.len() as u64) as usize
+    /// The only validator allowed to propose in this round.
+    pub fn leader(&self, height: u64, round: u64) -> &str {
+        let count = self.keys.len() as u64;
+        let index = (height % count + round % count) % count;
+        &self.keys[index as usize].public_key_id
     }
 
-    /// Approvals needed to accept a block: more than half of all validators.
+    /// Votes needed to accept a block: more than half of all validators.
     pub fn quorum(&self) -> usize {
-        self.ids.len() / 2 + 1
+        self.keys.len() / 2 + 1
     }
 
-    /// Whether enough different validators approved this exact block.
-    pub fn is_approved(&self, block: &Block, votes: &[Vote]) -> bool {
-        let approvals: HashSet<&String> = votes
+    /// Whether this is a validator's signed yes for exactly this block and round.
+    pub fn is_approval(&self, message: &Message, block: &Block, round: u64) -> bool {
+        let signed = self.key(&message.sender).is_some_and(|key| message.verify(key));
+        signed
+            && message.read::<Vote>(MessageType::Vote).is_some_and(|vote| {
+                vote.approve
+                    && vote.height == block.height
+                    && vote.round == round
+                    && vote.block_hash == block.block_hash
+            })
+    }
+
+    /// Whether the votes prove that enough different validators approved.
+    pub fn is_approved(&self, commit: &Commit) -> bool {
+        let voters: HashSet<&String> = commit
+            .votes
             .iter()
-            .filter(|v| v.result.is_ok() && v.block_hash == block.block_hash)
-            .map(|v| &v.validator_id)
-            .filter(|id| self.ids.contains(id))
+            .filter(|vote| self.is_approval(vote, &commit.block, commit.round))
+            .map(|vote| &vote.sender)
             .collect();
-        approvals.len() >= self.quorum()
+        voters.len() >= self.quorum()
     }
 }
 
-/// A block put forward by a leader. Not signed yet: validators are trusted
-/// and run in one process until Phase 6.
-#[derive(Debug, Clone)]
+/// A block put forward by the leader of a round.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
-    pub leader_id: String,
+    pub round: u64,
     pub block: Block,
 }
 
-/// One validator's answer to a proposal, with the reason if it is a no.
-#[derive(Debug, Clone)]
+/// A validator's decision on a proposal, with the reason if it is a no.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vote {
-    pub validator_id: String,
+    pub height: u64,
+    pub round: u64,
     pub block_hash: String,
-    pub result: Result<(), ProposalError>,
+    pub approve: bool,
+    pub reason: Option<String>,
 }
 
-/// What happened to one proposal.
-#[derive(Debug)]
-pub struct Round {
-    pub proposal: Proposal,
-    pub votes: Vec<Vote>,
-    pub approved: bool,
-    /// Validators that could not add an approved block, for example because
-    /// they are missing earlier blocks or their disk failed.
-    pub failed_commits: Vec<(String, ChainError)>,
+/// A replacement leader's request to take over a height.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewRound {
+    pub height: u64,
+    pub round: u64,
 }
 
-/// All validators in one process, talking through function calls.
-/// Phase 6 replaces this with real networking.
-pub struct LocalNetwork {
-    validators: ValidatorSet,
-    // One per entry in `validators`, in the same order.
-    nodes: Vec<Validator>,
+/// Answer to `NewRound`. If granted, the validator will ignore earlier rounds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Promise {
+    pub height: u64,
+    pub round: u64,
+    pub granted: bool,
+    /// The last proposal this validator approved at this height.
+    pub accepted: Option<Proposal>,
 }
 
-impl LocalNetwork {
-    /// Starts every validator, each with its own chain in `base_dir/<id>`.
-    pub fn open(validators: ValidatorSet, base_dir: &Path) -> Result<Self, StorageError> {
-        let nodes = validators
-            .ids
-            .iter()
-            .map(|id| Validator::open(id.clone(), validators.clone(), &base_dir.join(id)))
-            .collect::<Result<_, _>>()?;
-        Ok(LocalNetwork { validators, nodes })
-    }
+/// An approved block with the signed votes that prove it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Commit {
+    pub round: u64,
+    pub block: Block,
+    pub votes: Vec<Message>,
+}
 
-    pub fn register_gateway(&mut self, key: MLDSA) {
-        for node in &mut self.nodes {
-            node.register(key.clone());
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRequest {
+    pub from_height: u64,
+}
 
-    /// Sends a transaction to every validator. Returns the first rejection.
-    pub fn submit(&mut self, tx: &Transaction) -> Result<(), ValidationError> {
-        let results: Vec<_> = self.nodes.iter_mut().map(|n| n.submit(tx.clone())).collect();
-        results.into_iter().collect()
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncResponse {
+    pub blocks: Vec<Block>,
+}
 
-    /// Runs one round: the leader proposes, everyone votes, and an approved
-    /// block is added to every chain. Returns None if the leader has nothing
-    /// to propose.
-    pub fn run_round(&mut self) -> Option<Round> {
-        let height = self.block_count();
-        let leader = &self.nodes[self.validators.leader_index(height)];
-        let proposal = leader.propose()?;
-        Some(self.decide(proposal))
-    }
-
-    fn decide(&mut self, proposal: Proposal) -> Round {
-        let votes: Vec<Vote> = self.nodes.iter().map(|n| n.vote(&proposal)).collect();
-        let approved = self.validators.is_approved(&proposal.block, &votes);
-
-        let mut failed_commits = Vec::new();
-        if approved {
-            for node in &mut self.nodes {
-                if let Err(e) = node.commit(proposal.block.clone()) {
-                    failed_commits.push((node.id().to_string(), e));
-                }
-            }
-        }
-        Round {
-            proposal,
-            votes,
-            approved,
-            failed_commits,
-        }
-    }
-
-    /// Length of the longest chain among the validators.
-    pub fn block_count(&self) -> u64 {
-        self.nodes.iter().map(|n| n.chain.block_count()).max().unwrap_or(0)
-    }
+/// What a validator has promised and approved at one height. Saved to disk
+/// before every answer, so a restart cannot make it contradict itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Ballot {
+    pub height: u64,
+    pub promised_round: u64,
+    pub accepted: Option<Proposal>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::BlockError;
-    use crate::crypto::PostQuantumSignature;
-    use crate::storage::TestDir;
+    use crate::transaction::Transaction;
 
-    const IDS: [&str; 4] = ["V_A", "V_B", "V_C", "V_D"];
-
-    fn set() -> ValidatorSet {
-        ValidatorSet::new(IDS.map(String::from).to_vec()).unwrap()
+    fn key(id: &str) -> MLDSA {
+        MLDSA::new(id.to_string())
     }
 
-    fn network(dir: &TestDir) -> LocalNetwork {
-        let mut net = LocalNetwork::open(set(), &dir.0).unwrap();
-        net.register_gateway(MLDSA::new("A".to_string()));
-        net.register_gateway(MLDSA::new("B".to_string()));
-        net
-    }
-
-    fn offer() -> Transaction {
-        let seller = MLDSA::new("A".to_string());
-        Transaction::new("A".to_string(), "B".to_string(), 500, &seller)
-    }
-
-    fn trade() -> Transaction {
-        let mut tx = offer();
-        tx.buyer_signature = Some(MLDSA::new("B".to_string()).sign(&tx.signing_data()));
-        tx
-    }
-
-    fn approvals(round: &Round) -> usize {
-        round.votes.iter().filter(|v| v.result.is_ok()).count()
-    }
-
-    fn assert_all_reject(net: &mut LocalNetwork, proposal: Proposal, expected: ProposalError) {
-        let before = net.block_count();
-        let round = net.decide(proposal);
-        assert!(!round.approved);
-        for vote in &round.votes {
-            assert_eq!(vote.result, Err(expected.clone()));
-        }
-        assert_eq!(net.block_count(), before);
+    fn set(ids: &[&str]) -> ValidatorSet {
+        ValidatorSet::new(ids.iter().map(|id| key(id)).collect()).unwrap()
     }
 
     #[test]
     fn validator_set_must_be_usable() {
         assert_eq!(ValidatorSet::new(vec![]).unwrap_err(), ValidatorSetError::Empty);
-        let ids = vec!["A".to_string(), "A".to_string()];
         let expected = ValidatorSetError::Duplicate("A".to_string());
-        assert_eq!(ValidatorSet::new(ids).unwrap_err(), expected);
+        assert_eq!(ValidatorSet::new(vec![key("A"), key("A")]).unwrap_err(), expected);
     }
 
     #[test]
     fn quorum_is_more_than_half() {
-        let quorum = |n: usize| {
-            ValidatorSet::new((0..n).map(|i| i.to_string()).collect()).unwrap().quorum()
+        let ids = ["A", "B", "C", "D", "E"];
+        assert_eq!([1, 2, 3, 4, 5].map(|n| set(&ids[..n]).quorum()), [1, 2, 2, 3, 3]);
+    }
+
+    #[test]
+    fn leader_changes_with_height_and_round() {
+        let set = set(&["A", "B", "C", "D"]);
+        assert_eq!([0, 1, 2, 3, 4].map(|h| set.leader(h, 0)), ["A", "B", "C", "D", "A"]);
+        assert_eq!([0, 1, 2, 3, 4].map(|r| set.leader(1, r)), ["B", "C", "D", "A", "B"]);
+    }
+
+    #[test]
+    fn approval_needs_a_majority_of_signed_votes() {
+        let set = set(&["A", "B", "C", "D"]);
+        let tx = Transaction::new("G".to_string(), "H".to_string(), 1, &key("G"));
+        let block = Block::new(0, "prev".to_string(), vec![tx]);
+        let vote = |id: &str, round, approve, hash: &str| {
+            let vote = Vote {
+                height: 0,
+                round,
+                block_hash: hash.to_string(),
+                approve,
+                reason: None,
+            };
+            Message::new(MessageType::Vote, &vote, &key(id))
         };
-        assert_eq!([1, 2, 3, 4, 5].map(quorum), [1, 2, 2, 3, 3]);
-    }
-
-    #[test]
-    fn leaders_rotate_and_chains_stay_identical() {
-        let dir = TestDir::new();
-        let mut net = network(&dir);
-        let mut leaders = Vec::new();
-        for _ in 0..5 {
-            net.submit(&trade()).unwrap();
-            let round = net.run_round().unwrap();
-            assert!(round.approved && round.failed_commits.is_empty());
-            assert_eq!(approvals(&round), 4);
-            leaders.push(round.proposal.leader_id);
-            for node in &net.nodes {
-                assert_eq!(node.chain.tip_hash(), round.proposal.block.block_hash);
-                assert_eq!(node.mempool.size(), 0);
-            }
-        }
-        assert_eq!(leaders, ["V_A", "V_B", "V_C", "V_D", "V_A"]);
-    }
-
-    #[test]
-    fn no_round_without_transactions() {
-        let dir = TestDir::new();
-        assert!(network(&dir).run_round().is_none());
-    }
-
-    #[test]
-    fn rotation_continues_after_restart() {
-        let dir = TestDir::new();
-        let tx = trade();
-        let mut net = network(&dir);
-        net.submit(&tx).unwrap();
-        net.run_round().unwrap();
-        drop(net);
-
-        let mut net = network(&dir);
-        assert_eq!(net.submit(&tx), Err(ValidationError::DuplicateTransaction));
-        net.submit(&trade()).unwrap();
-        assert_eq!(net.run_round().unwrap().proposal.leader_id, "V_B");
-    }
-
-    #[test]
-    fn rejects_proposal_out_of_turn() {
-        let dir = TestDir::new();
-        let mut net = network(&dir);
-        net.submit(&trade()).unwrap();
-        let proposal = net.nodes[1].propose().unwrap();
-        let expected = ProposalError::NotLeader {
-            expected: "V_A".to_string(),
-            found: "V_B".to_string(),
+        let yes = |id: &str| vote(id, 1, true, &block.block_hash);
+        let approved = |third: Message| {
+            set.is_approved(&Commit {
+                round: 1,
+                block: block.clone(),
+                votes: vec![yes("A"), yes("B"), third],
+            })
         };
-        assert_all_reject(&mut net, proposal, expected);
-    }
 
-    #[test]
-    fn rejects_block_containing_invalid_transaction() {
-        // Correct hashes, but the trade was never confirmed by the buyer.
-        let dir = TestDir::new();
-        let mut net = network(&dir);
-        let tx = offer();
-        let expected = ProposalError::Transaction {
-            id: tx.id.clone(),
-            error: ValidationError::MissingBuyerSignature,
-        };
-        let proposal = Proposal {
-            leader_id: "V_A".to_string(),
-            block: net.nodes[0].chain.build_next(vec![tx]),
-        };
-        assert_all_reject(&mut net, proposal, expected);
-    }
-
-    #[test]
-    fn rejects_tampered_and_oversized_blocks() {
-        let dir = TestDir::new();
-        let mut net = network(&dir);
-        net.submit(&trade()).unwrap();
-        net.submit(&trade()).unwrap();
-        let proposal = net.nodes[0].propose().unwrap();
-
-        let mut tampered = proposal.clone();
-        tampered.block.transactions[0].energy_wh = 5000;
-        let expected = ProposalError::Block(BlockError::WrongMerkleRoot);
-        assert_all_reject(&mut net, tampered, expected);
-
-        for node in &mut net.nodes {
-            node.max_block_transactions = 1;
-        }
-        let expected = ProposalError::TooManyTransactions { limit: 1, found: 2 };
-        assert_all_reject(&mut net, proposal, expected);
-    }
-
-    #[test]
-    fn needs_three_of_four_distinct_approvals() {
-        let dir = TestDir::new();
-        let net = network(&dir);
-        let block = net.nodes[0].chain.build_next(vec![trade()]);
-        let vote = |id: &str| Vote {
-            validator_id: id.to_string(),
-            block_hash: block.block_hash.clone(),
-            result: Ok(()),
-        };
-        let approved = |votes: &[Vote]| set().is_approved(&block, votes);
-
-        assert!(approved(&[vote("V_A"), vote("V_B"), vote("V_C")]));
-        assert!(!approved(&[vote("V_A"), vote("V_B")]));
-        assert!(!approved(&[vote("V_A"), vote("V_B"), vote("V_B")]));
-        assert!(!approved(&[vote("V_A"), vote("V_B"), vote("stranger")]));
-
-        let mut other_block = vote("V_C");
-        other_block.block_hash = "other".to_string();
-        assert!(!approved(&[vote("V_A"), vote("V_B"), other_block]));
-    }
-
-    #[test]
-    fn one_validator_behind_does_not_stop_the_round() {
-        let dir = TestDir::new();
-        let mut net = network(&dir);
-        net.submit(&trade()).unwrap();
-        net.run_round().unwrap();
-        drop(net);
-
-        // V_D loses its saved chain.
-        std::fs::remove_dir_all(dir.0.join("V_D")).unwrap();
-        let mut net = network(&dir);
-        net.submit(&trade()).unwrap();
-        let round = net.run_round().unwrap();
-        assert!(round.approved);
-        assert_eq!(approvals(&round), 3);
-        assert_eq!(round.failed_commits.len(), 1);
-        assert_eq!(round.failed_commits[0].0, "V_D");
-        assert_eq!(net.block_count(), 2);
+        assert!(approved(yes("C")));
+        assert!(!approved(yes("B")), "repeated voter");
+        assert!(!approved(yes("X")), "not a validator");
+        assert!(!approved(vote("C", 1, false, &block.block_hash)), "voted no");
+        assert!(!approved(vote("C", 0, true, &block.block_hash)), "other round");
+        assert!(!approved(vote("C", 1, true, "other")), "other block");
+        let mut forged = yes("X");
+        forged.sender = "C".to_string();
+        assert!(!approved(forged), "forged sender");
     }
 }

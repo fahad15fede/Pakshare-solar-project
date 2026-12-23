@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::block::{Block, BlockError};
 use crate::blockchain::{Blockchain, ChainError};
-use crate::consensus::{Proposal, ValidatorSet, Vote};
+use crate::consensus::{Ballot, NewRound, Proposal, ValidatorSet, Vote};
 use crate::crypto::MLDSA;
 use crate::mempool::Mempool;
-use crate::storage::StorageError;
+use crate::storage::{StorageError, read_json, write_atomic};
 use crate::transaction::Transaction;
 
 /// Default for `Validator::max_block_transactions`.
@@ -44,9 +44,12 @@ impl std::error::Error for ValidationError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposalError {
     NotLeader { expected: String, found: String },
+    OldRound { current: u64, found: u64 },
+    SecondProposal,
     TooManyTransactions { limit: usize, found: usize },
     Block(BlockError),
     Transaction { id: String, error: ValidationError },
+    Storage(String),
 }
 
 impl fmt::Display for ProposalError {
@@ -55,11 +58,16 @@ impl fmt::Display for ProposalError {
             Self::NotLeader { expected, found } => {
                 write!(f, "proposed by {found}, but the leader is {expected}")
             }
+            Self::OldRound { current, found } => {
+                write!(f, "round {found} is over, now in round {current}")
+            }
+            Self::SecondProposal => write!(f, "another block was proposed in this round"),
             Self::TooManyTransactions { limit, found } => {
                 write!(f, "{found} transactions, but the limit is {limit}")
             }
             Self::Block(e) => write!(f, "{e}"),
             Self::Transaction { id, error } => write!(f, "transaction {id}: {error}"),
+            Self::Storage(e) => write!(f, "could not save the vote: {e}"),
         }
     }
 }
@@ -67,8 +75,9 @@ impl fmt::Display for ProposalError {
 impl std::error::Error for ProposalError {}
 
 pub struct Validator {
-    id: String,
     validators: ValidatorSet,
+    ballot: Ballot,
+    ballot_path: PathBuf,
     // Known gateways and the key used to verify each one's signatures.
     participants: HashMap<String, MLDSA>,
     pub mempool: Mempool,
@@ -77,24 +86,26 @@ pub struct Validator {
 }
 
 impl Validator {
-    /// Starts a validator, recovering any chain saved in `blocks_dir`.
-    pub fn open(
-        id: String,
-        validators: ValidatorSet,
-        blocks_dir: &Path,
-    ) -> Result<Self, StorageError> {
+    /// Starts a validator, recovering any chain and vote saved in `dir`.
+    pub fn open(validators: ValidatorSet, dir: &Path) -> Result<Self, StorageError> {
+        let ballot_path = dir.join("vote_state.json");
         Ok(Validator {
-            id,
             validators,
+            ballot: read_json(&ballot_path)?.unwrap_or_default(),
+            ballot_path,
             participants: HashMap::new(),
             mempool: Mempool::new(),
-            chain: Blockchain::open(blocks_dir)?,
+            chain: Blockchain::open(dir)?,
             max_block_transactions: MAX_TRANSACTIONS_PER_BLOCK,
         })
     }
 
     pub fn register(&mut self, key: MLDSA) {
         self.participants.insert(key.public_key_id.clone(), key);
+    }
+
+    pub fn gateway_key(&self, id: &str) -> Option<&MLDSA> {
+        self.participants.get(id)
     }
 
     /// Validates a transaction and, if accepted, adds it to the mempool.
@@ -109,51 +120,121 @@ impl Validator {
         Ok(())
     }
 
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Proposes a block of the oldest pending transactions, up to the block
-    /// limit. Changes nothing: the block is added by `commit` once approved.
-    /// Returns None if nothing is pending.
-    pub fn propose(&self) -> Option<Proposal> {
+    /// Builds a block of the oldest pending transactions, up to the block
+    /// limit. Returns None if nothing is pending.
+    pub fn build_block(&self) -> Option<Block> {
         let pending = self.mempool.pending();
         let count = pending.len().min(self.max_block_transactions);
         if count == 0 {
             return None;
         }
-        Some(Proposal {
-            leader_id: self.id.clone(),
-            block: self.chain.build_next(pending[..count].to_vec()),
-        })
+        Some(self.chain.build_next(pending[..count].to_vec()))
     }
 
-    pub fn vote(&self, proposal: &Proposal) -> Vote {
-        Vote {
-            validator_id: self.id.clone(),
-            block_hash: proposal.block.block_hash.clone(),
-            result: self.verify_proposal(proposal),
+    /// Whether there is something to decide at the current height.
+    pub fn has_work(&self) -> bool {
+        !self.mempool.pending().is_empty() || self.ballot().accepted.is_some()
+    }
+
+    /// This validator's promises and approvals at the current height.
+    pub fn ballot(&self) -> Ballot {
+        let height = self.chain.block_count();
+        if self.ballot.height == height {
+            self.ballot.clone()
+        } else {
+            Ballot {
+                height,
+                ..Ballot::default()
+            }
         }
     }
 
+    /// Agrees to ignore earlier rounds, and returns the proposal this
+    /// validator last approved at this height, if any.
+    pub fn promise(
+        &mut self,
+        leader_id: &str,
+        request: &NewRound,
+    ) -> Result<Option<Proposal>, ProposalError> {
+        let mut ballot = self.check_turn(leader_id, request.height, request.round)?;
+        if request.round > ballot.promised_round {
+            ballot.promised_round = request.round;
+            self.save_ballot(ballot.clone())?;
+        }
+        Ok(ballot.accepted)
+    }
+
+    /// Votes on a proposal. An approval is saved to disk before this returns.
+    pub fn vote(&mut self, leader_id: &str, proposal: &Proposal) -> Vote {
+        let result = self.accept(leader_id, proposal);
+        Vote {
+            height: proposal.block.height,
+            round: proposal.round,
+            block_hash: proposal.block.block_hash.clone(),
+            approve: result.is_ok(),
+            reason: result.err().map(|e| e.to_string()),
+        }
+    }
+
+    fn accept(&mut self, leader_id: &str, proposal: &Proposal) -> Result<(), ProposalError> {
+        let mut ballot = self.check_turn(leader_id, proposal.block.height, proposal.round)?;
+        if let Some(accepted) = &ballot.accepted
+            && accepted.round == proposal.round
+            && accepted.block.block_hash != proposal.block.block_hash
+        {
+            return Err(ProposalError::SecondProposal);
+        }
+        self.verify_block(&proposal.block)?;
+
+        ballot.promised_round = proposal.round;
+        ballot.accepted = Some(proposal.clone());
+        self.save_ballot(ballot)
+    }
+
+    // Checks that the height is current, the sender leads this round, and no
+    // later round was promised.
+    fn check_turn(&self, sender: &str, height: u64, round: u64) -> Result<Ballot, ProposalError> {
+        let ballot = self.ballot();
+        if height != ballot.height {
+            return Err(ProposalError::Block(BlockError::WrongHeight {
+                expected: ballot.height,
+                found: height,
+            }));
+        }
+        let leader = self.validators.leader(height, round);
+        if sender != leader {
+            return Err(ProposalError::NotLeader {
+                expected: leader.to_string(),
+                found: sender.to_string(),
+            });
+        }
+        if round < ballot.promised_round {
+            return Err(ProposalError::OldRound {
+                current: ballot.promised_round,
+                found: round,
+            });
+        }
+        Ok(ballot)
+    }
+
+    fn save_ballot(&mut self, ballot: Ballot) -> Result<(), ProposalError> {
+        let json = serde_json::to_vec(&ballot).expect("ballots always serialize to JSON");
+        write_atomic(&self.ballot_path, &json)
+            .map_err(|e| ProposalError::Storage(e.to_string()))?;
+        self.ballot = ballot;
+        Ok(())
+    }
+
     /// Adds an approved block to the chain and drops its transactions from the
-    /// mempool. If that fails they stay pending.
+    /// mempool. If that fails they stay pending. Does not check approval.
     pub fn commit(&mut self, block: Block) -> Result<(), ChainError> {
         self.chain.append(block.clone())?;
         self.mempool.remove_committed(&block.transactions);
         Ok(())
     }
 
-    fn verify_proposal(&self, proposal: &Proposal) -> Result<(), ProposalError> {
-        let block = &proposal.block;
-
-        let leader = self.validators.leader(block.height);
-        if proposal.leader_id != leader {
-            return Err(ProposalError::NotLeader {
-                expected: leader.to_string(),
-                found: proposal.leader_id.clone(),
-            });
-        }
+    /// Checks that a block fits on the chain and every trade in it is valid.
+    pub fn verify_block(&self, block: &Block) -> Result<(), ProposalError> {
         if block.transactions.len() > self.max_block_transactions {
             return Err(ProposalError::TooManyTransactions {
                 limit: self.max_block_transactions,
@@ -215,8 +296,8 @@ mod tests {
     }
 
     fn validator(dir: &TestDir) -> Validator {
-        let validators = ValidatorSet::new(vec!["V".to_string()]).unwrap();
-        let mut v = Validator::open("V".to_string(), validators, &dir.0).unwrap();
+        let validators = ValidatorSet::new(vec![key("V")]).unwrap();
+        let mut v = Validator::open(validators, &dir.0).unwrap();
         v.register(key("A"));
         v.register(key("B"));
         v
@@ -224,12 +305,12 @@ mod tests {
 
     // The only validator, so its own proposal needs no other votes.
     fn create_block(v: &mut Validator) -> Result<Option<Block>, ChainError> {
-        let Some(proposal) = v.propose() else {
+        let Some(block) = v.build_block() else {
             return Ok(None);
         };
-        assert_eq!(v.vote(&proposal).result, Ok(()));
-        v.commit(proposal.block.clone())?;
-        Ok(Some(proposal.block))
+        assert_eq!(v.verify_block(&block), Ok(()));
+        v.commit(block.clone())?;
+        Ok(Some(block))
     }
 
     fn tx(seller: &str, buyer: &str, energy_wh: u64, signer: &str) -> Transaction {
@@ -388,5 +469,92 @@ mod tests {
         std::fs::create_dir(&dir.0).unwrap();
         assert!(create_block(&mut v).unwrap().is_some());
         assert_eq!((v.chain.block_count(), v.mempool.size()), (1, 0));
+    }
+
+    // One of four validators, so that rounds have different leaders.
+    fn voter(dir: &TestDir) -> Validator {
+        let keys = ["V0", "V1", "V2", "V3"].map(key).to_vec();
+        let mut v = Validator::open(ValidatorSet::new(keys).unwrap(), &dir.0).unwrap();
+        v.register(key("A"));
+        v.register(key("B"));
+        v
+    }
+
+    fn proposal(v: &Validator, round: u64, tx: Transaction) -> Proposal {
+        Proposal {
+            round,
+            block: v.chain.build_next(vec![tx]),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_proposals() {
+        let dir = TestDir::new();
+        let mut v = voter(&dir);
+        let good = proposal(&v, 0, tx("A", "B", 500, "A"));
+
+        let expected = ProposalError::NotLeader {
+            expected: "V0".to_string(),
+            found: "V1".to_string(),
+        };
+        assert_eq!(v.accept("V1", &good), Err(expected));
+
+        let mut tampered = good.clone();
+        tampered.block.transactions[0].energy_wh = 5000;
+        let expected = ProposalError::Block(BlockError::WrongMerkleRoot);
+        assert_eq!(v.accept("V0", &tampered), Err(expected));
+
+        let mut offer = tx("A", "B", 500, "A");
+        offer.buyer_signature = None;
+        let expected = ProposalError::Transaction {
+            id: offer.id.clone(),
+            error: ValidationError::MissingBuyerSignature,
+        };
+        assert_eq!(v.accept("V0", &proposal(&v, 0, offer)), Err(expected));
+
+        let mut big = good.clone();
+        big.block = v.chain.build_next(vec![tx("A", "B", 1, "A"), tx("A", "B", 2, "A")]);
+        v.max_block_transactions = 1;
+        let expected = ProposalError::TooManyTransactions { limit: 1, found: 2 };
+        assert_eq!(v.accept("V0", &big), Err(expected));
+
+        assert!(v.ballot().accepted.is_none());
+        assert!(v.vote("V0", &good).approve);
+    }
+
+    #[test]
+    fn remembers_votes_and_promises_after_restart() {
+        let dir = TestDir::new();
+        let mut v = voter(&dir);
+        let first = proposal(&v, 0, tx("A", "B", 1, "A"));
+        let second = proposal(&v, 0, tx("A", "B", 2, "A"));
+        assert_eq!(v.accept("V0", &first), Ok(()));
+        drop(v);
+
+        let mut v = voter(&dir);
+        assert_eq!(v.accept("V0", &second), Err(ProposalError::SecondProposal));
+        assert_eq!(v.accept("V0", &first), Ok(()), "same proposal again is fine");
+
+        let request = NewRound { height: 0, round: 1 };
+        let accepted = v.promise("V1", &request).unwrap().unwrap();
+        assert_eq!(accepted.block.block_hash, first.block.block_hash);
+        drop(v);
+
+        let mut v = voter(&dir);
+        let expected = ProposalError::OldRound { current: 1, found: 0 };
+        assert_eq!(v.accept("V0", &first), Err(expected));
+    }
+
+    #[test]
+    fn votes_do_not_carry_over_to_the_next_height() {
+        let dir = TestDir::new();
+        let mut v = voter(&dir);
+        let first = proposal(&v, 4, tx("A", "B", 1, "A"));
+        assert_eq!(v.accept("V0", &first), Ok(()));
+        v.commit(first.block).unwrap();
+
+        assert!(!v.has_work());
+        let next = proposal(&v, 0, tx("A", "B", 2, "A"));
+        assert_eq!(v.accept("V1", &next), Ok(()));
     }
 }
