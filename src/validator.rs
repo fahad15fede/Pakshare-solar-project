@@ -115,6 +115,16 @@ impl Validator {
     }
 
     fn check_recovered(&mut self) -> Result<(), StorageError> {
+        // Hashes alone would not reveal a chain that was rewritten completely.
+        for block in self.chain.blocks_from(0, usize::MAX) {
+            for tx in &block.transactions {
+                self.check_transaction(tx).map_err(|e| StorageError::InvalidFile {
+                    path: self.chain.file_of(block.height),
+                    reason: format!("transaction {}: {e}", tx.id),
+                })?;
+            }
+        }
+
         // Left over if we stopped between saving a block and tidying up.
         let committed: Vec<Transaction> = self
             .mempool
@@ -697,6 +707,19 @@ mod tests {
         let result = v.submit(tx("A", "B", 500, "A"));
         assert!(matches!(result, Err(ValidationError::Storage(_))));
         assert_eq!(v.mempool.size(), 0);
+    }
+
+    #[test]
+    fn refuses_to_start_with_forged_chain() {
+        // Correct hashes, but the trade is signed by someone else.
+        let dir = TestDir::new();
+        let mut v = validator(&dir);
+        v.commit(v.chain.build_next(vec![tx("A", "B", 500, "B")])).unwrap();
+
+        let set = ValidatorSet::new(vec![key("V")]).unwrap();
+        let error = Validator::open(set, vec![key("A"), key("B")], &dir.0).err().unwrap();
+        let error = error.to_string();
+        assert!(error.contains("block_0.json") && error.contains("invalid seller"), "{error}");
     }
 
     #[test]

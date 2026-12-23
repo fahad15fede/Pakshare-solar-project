@@ -13,6 +13,7 @@ fi
 export PAKSHARE_FIRST_PORT=${PAKSHARE_FIRST_PORT:-7401}
 work=$(mktemp -d)
 cd "$work"
+"$BIN" keygen >/dev/null || exit 1
 declare -A pids
 failures=0
 

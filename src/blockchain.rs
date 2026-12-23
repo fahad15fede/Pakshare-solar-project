@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::block::{Block, BlockError};
 use crate::storage::{Storage, StorageError};
@@ -63,6 +63,11 @@ impl Blockchain {
         let start = usize::try_from(height).unwrap_or(usize::MAX).min(self.blocks.len());
         let end = start.saturating_add(limit).min(self.blocks.len());
         &self.blocks[start..end]
+    }
+
+    /// The file holding the block at this height.
+    pub fn file_of(&self, height: u64) -> PathBuf {
+        self.storage.block_path(height)
     }
 
     pub fn contains_transaction(&self, id: &str) -> bool {

@@ -2,7 +2,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::crypto::{MLDSA, PostQuantumSignature};
+use crate::crypto::{MLDSA, PostQuantumSignature, signature_text};
 
 /// An energy trade agreed between two gateways.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,9 +13,11 @@ pub struct Transaction {
     pub energy_wh: u64,
     pub timestamp: String,
 
+    #[serde(with = "signature_text")]
     pub seller_signature: Vec<u8>,
     // The buyer's confirmation. While this is None the transaction is only an
     // offer, and validators reject it.
+    #[serde(with = "signature_text::optional")]
     pub buyer_signature: Option<Vec<u8>>,
 }
 

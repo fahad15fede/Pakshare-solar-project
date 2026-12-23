@@ -53,11 +53,13 @@ impl Mode {
 }
 
 pub struct Setup {
+    /// Holds everything this run creates. Must contain the keys.
+    pub dir: PathBuf,
     pub validators: ValidatorSet,
     pub peers: Vec<Peer>,
     /// Signs the messages that carry trades.
     pub gateway: MLDSA,
-    pub new_trade: fn(u64) -> Transaction,
+    pub new_trade: Box<dyn Fn(u64) -> Transaction + Sync>,
 }
 
 struct Process {
@@ -145,14 +147,13 @@ fn block_file(dir: &Path, height: usize) -> PathBuf {
 }
 
 pub fn run(setup: &Setup, trades: usize, mode: Mode) -> Result<(), Box<dyn Error>> {
-    let dir = std::env::current_dir()?.join("stress").join(Uuid::new_v4().to_string());
-    fs::create_dir_all(&dir)?;
+    let dir = &setup.dir;
     println!("{trades} trades, mode: {mode:?}, data in {}", dir.display());
 
     let mut processes = Vec::new();
     let mut chains = Vec::new();
     for peer in &setup.peers {
-        processes.push(Process::start(&peer.id, &dir)?);
+        processes.push(Process::start(&peer.id, dir)?);
         chains.push(ChainReader {
             dir: dir.join("blocks").join(&peer.id),
             ..ChainReader::default()
@@ -302,7 +303,7 @@ pub fn run(setup: &Setup, trades: usize, mode: Mode) -> Result<(), Box<dyn Error
     drop(processes);
     let complete = accepted.len() == trades && lost == 0 && duplicates == 0;
     if complete && identical && left_pending == 0 && led_again {
-        fs::remove_dir_all(&dir)?;
+        fs::remove_dir_all(dir)?;
         println!("PASSED");
         Ok(())
     } else {

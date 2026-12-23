@@ -1,3 +1,5 @@
 /target
 /blocks
 /stress
+/keys
+*.key

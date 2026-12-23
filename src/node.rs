@@ -25,6 +25,8 @@ use crate::validator::Validator;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_SYNC_BLOCKS: usize = 5;
+/// Later blocks are left out of a sync response once it holds this many trades.
+const MAX_SYNC_TRANSACTIONS: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct Peer {
@@ -34,10 +36,15 @@ pub struct Peer {
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
-    /// How long to wait for a block before moving to the next leader.
+    /// How long to wait for a block before moving to the next leader. This and
+    /// `request_timeout` are for round 0 and grow in later rounds.
     pub round_timeout: Duration,
     /// How long to wait for one peer. Should be well below `round_timeout`.
     pub request_timeout: Duration,
+    /// Timeouts grow with each failed round, up to this many times. With fixed
+    /// ones, a block too large to be checked in time would fail in every round
+    /// forever. A higher limit means slower recovery after long outages.
+    pub max_timeout_factor: u32,
     /// Print what the node is doing.
     pub log: bool,
 }
@@ -47,6 +54,7 @@ impl Default for NodeConfig {
         NodeConfig {
             round_timeout: Duration::from_secs(3),
             request_timeout: Duration::from_secs(1),
+            max_timeout_factor: 5,
             log: true,
         }
     }
@@ -160,7 +168,7 @@ pub fn submit_transaction(
     timeout: Duration,
 ) -> io::Result<Ack> {
     let message = Message::new(MessageType::Transaction, tx, gateway);
-    let reply = network::request(validator.addr, &message, timeout)?;
+    let reply = network::request(validator.addr, &message, timeout, timeout)?;
     check_reply(reply, &validator.id, validators)
         .and_then(|reply| reply.read(MessageType::Ack))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid reply"))
@@ -218,7 +226,7 @@ impl Shared {
     fn serve_connection(&self, stream: &TcpStream) {
         let exchange = || -> io::Result<()> {
             stream.set_nonblocking(false)?;
-            network::set_timeouts(stream, self.config.request_timeout)?;
+            network::set_timeouts(stream, self.longest_request_timeout())?;
             let message = network::receive(stream)?;
             network::send(stream, &self.answer(&message))
         };
@@ -279,7 +287,7 @@ impl Shared {
 
         // Only the first validator passes it on, so messages do not circulate.
         if from_validator.is_none() {
-            self.broadcast(self.message(MessageType::Transaction, &tx));
+            self.broadcast(self.message(MessageType::Transaction, &tx), 0);
         }
         Ok(self.accepted())
     }
@@ -321,7 +329,18 @@ impl Shared {
         let blocks = {
             let state = self.state();
             let chain = &state.validator.chain;
-            chain.blocks_from(request.from_height, MAX_SYNC_BLOCKS).to_vec()
+            let mut transactions = 0;
+            chain
+                .blocks_from(request.from_height, MAX_SYNC_BLOCKS)
+                .iter()
+                // Always at least one block, however large.
+                .take_while(|block| {
+                    let first = transactions == 0;
+                    transactions += block.transactions.len();
+                    first || transactions <= MAX_SYNC_TRANSACTIONS
+                })
+                .cloned()
+                .collect()
         };
         self.message(MessageType::SyncResponse, &SyncResponse { blocks })
     }
@@ -349,22 +368,40 @@ impl Shared {
 
     // ---- Talking to other validators ----
 
+    fn timeout_in(&self, base: Duration, round: u64) -> Duration {
+        let factor = u32::try_from(round.saturating_add(1)).unwrap_or(u32::MAX);
+        base * factor.min(self.config.max_timeout_factor)
+    }
+
+    fn longest_request_timeout(&self) -> Duration {
+        self.timeout_in(self.config.request_timeout, u64::MAX)
+    }
+
     // Sends a request and returns the reply if that peer really signed it.
     fn ask(&self, peer: &Peer, message: &Message) -> Option<Message> {
-        let reply = network::request(peer.addr, message, self.config.request_timeout).ok()?;
+        let reply = network::request(
+            peer.addr,
+            message,
+            self.config.request_timeout,
+            self.longest_request_timeout(),
+        )
+        .ok()?;
         check_reply(reply, &peer.id, &self.validators)
     }
 
     // Sends to all peers at once. Replies arrive on the channel, which closes
-    // when every peer has answered or failed. It is fine to ignore it.
-    fn broadcast(&self, message: Message) -> Receiver<Message> {
+    // when every peer has answered or failed. It is fine to ignore it. Later
+    // rounds wait longer.
+    fn broadcast(&self, message: Message, round: u64) -> Receiver<Message> {
         let (sender, receiver) = mpsc::channel();
         let message = Arc::new(message);
         for peer in self.peers.clone() {
             let (sender, message) = (sender.clone(), message.clone());
-            let (validators, timeout) = (self.validators.clone(), self.config.request_timeout);
+            let validators = self.validators.clone();
+            let connect_timeout = self.config.request_timeout;
+            let reply_timeout = self.timeout_in(connect_timeout, round);
             thread::spawn(move || {
-                let reply = network::request(peer.addr, &message, timeout).ok();
+                let reply = network::request(peer.addr, &message, connect_timeout, reply_timeout).ok();
                 if let Some(reply) = reply.and_then(|r| check_reply(r, &peer.id, &validators)) {
                     let _ = sender.send(reply);
                 }
@@ -460,7 +497,7 @@ impl Shared {
         let (height, round) = (state.height, state.round);
         let leader = self.validators.leader(height, round);
         let waited = state.waiting_since.get_or_insert_with(Instant::now).elapsed();
-        if waited >= self.config.round_timeout {
+        if waited >= self.timeout_in(self.config.round_timeout, round) {
             state.enter_round(round.saturating_add(1));
             drop(state);
             self.log(format!("no block {height} from {leader} in time, trying the next leader"));
@@ -501,7 +538,8 @@ impl Shared {
 
         let quorum = self.validators.quorum();
         if votes.len() < quorum {
-            for reply in self.broadcast(self.message(MessageType::BlockProposal, &proposal)) {
+            let message = self.message(MessageType::BlockProposal, &proposal);
+            for reply in self.broadcast(message, round) {
                 if self.validators.is_approval(&reply, &proposal.block, round) {
                     votes.push(reply);
                 }
@@ -523,7 +561,7 @@ impl Shared {
             block: proposal.block.clone(),
             votes,
         };
-        self.broadcast(self.message(MessageType::BlockCommit, &commit));
+        self.broadcast(self.message(MessageType::BlockCommit, &commit), round);
         self.add_block(proposal.block)
     }
 
@@ -536,7 +574,8 @@ impl Shared {
 
         let quorum = self.validators.quorum();
         if accepted.len() < quorum {
-            for reply in self.broadcast(self.message(MessageType::NewRound, &request)) {
+            let message = self.message(MessageType::NewRound, &request);
+            for reply in self.broadcast(message, request.round) {
                 if let Some(promise) = reply.read::<Promise>(MessageType::Promise)
                     && promise.granted
                     && promise.height == request.height
@@ -690,7 +729,7 @@ mod tests {
         if state() == LinkState::Down {
             return Ok(());
         }
-        let reply = network::request(target, &message, TIMEOUT)?;
+        let reply = network::request(target, &message, TIMEOUT, TIMEOUT)?;
         if state() == LinkState::Up {
             network::send(stream, &reply)?;
         }
@@ -704,6 +743,7 @@ mod tests {
         links: Option<Links>,
         dir: TestDir,
         submitted: Mutex<Vec<String>>,
+        config: NodeConfig,
     }
 
     impl Cluster {
@@ -737,6 +777,12 @@ mod tests {
                 peers,
                 dir,
                 submitted: Mutex::new(Vec::new()),
+                config: NodeConfig {
+                    round_timeout: Duration::from_millis(500),
+                    request_timeout: Duration::from_millis(400),
+                    max_timeout_factor: 5,
+                    log: false,
+                },
             };
             for (i, listener) in listeners.into_iter().enumerate() {
                 if running.contains(&i) {
@@ -754,11 +800,7 @@ mod tests {
                 }
             }
             peers.remove(i);
-            let config = NodeConfig {
-                round_timeout: Duration::from_millis(500),
-                request_timeout: Duration::from_millis(400),
-                log: false,
-            };
+            let config = self.config.clone();
             let gateways = vec![key("A"), key("B")];
             let dir = self.dir.0.join(IDS[i]);
             let node = Node::start(key(IDS[i]), set(), gateways, listener, peers, &dir, config);
@@ -782,7 +824,7 @@ mod tests {
         }
 
         fn send(&self, i: usize, message: &Message) -> Message {
-            network::request(self.peers[i].addr, message, TIMEOUT).unwrap()
+            network::request(self.peers[i].addr, message, TIMEOUT, TIMEOUT).unwrap()
         }
 
         fn running(&self) -> impl Iterator<Item = &Node> {
@@ -802,7 +844,7 @@ mod tests {
         fn wait_for_all_trades(&self) {
             let mut expected = self.submitted.lock().unwrap().clone();
             expected.sort();
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(60);
             let trades = |node: &Node| {
                 let state = node.shared.state();
                 let blocks = state.validator.chain.blocks_from(0, usize::MAX);
@@ -816,7 +858,11 @@ mod tests {
             };
             while self.running().any(|n| trades(n) != expected) {
                 let counts = self.block_counts();
-                assert!(Instant::now() < deadline, "trades missing, blocks: {counts:?}");
+                let rounds: Vec<u64> = self.running().map(|n| n.shared.state().round).collect();
+                assert!(
+                    Instant::now() < deadline,
+                    "trades missing, blocks: {counts:?}, rounds: {rounds:?}"
+                );
                 thread::sleep(POLL_INTERVAL);
             }
             self.wait_for(self.block_counts()[0]);
@@ -1004,6 +1050,23 @@ mod tests {
 
         cluster.send(0, &commit(&["V1", "V2", "V3"]));
         cluster.wait_for(1);
+    }
+
+    #[test]
+    fn slow_validators_still_agree_on_a_full_block() {
+        // Handling a full block takes much longer than these timeouts.
+        let mut cluster = Cluster::start(&[]);
+        cluster.config.round_timeout = Duration::from_millis(120);
+        cluster.config.request_timeout = Duration::from_millis(40);
+        cluster.config.max_timeout_factor = 50;
+        cluster.restart(0);
+        for wh in 1..=100 {
+            assert!(cluster.submit(0, &trade(wh)).accepted);
+        }
+        for i in 1..4 {
+            cluster.restart(i);
+        }
+        cluster.wait_for_all_trades();
     }
 
     #[test]

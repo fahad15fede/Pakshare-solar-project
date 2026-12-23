@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{MLDSA, PostQuantumSignature};
+use crate::crypto::{MLDSA, PostQuantumSignature, signature_text};
 
 const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -42,6 +42,7 @@ pub struct Message {
     pub sender: String,
     // JSON text rather than nested JSON, so the exact signed bytes are kept.
     payload: String,
+    #[serde(with = "signature_text")]
     signature: Vec<u8>,
 }
 
@@ -85,10 +86,16 @@ pub struct Ack {
 }
 
 /// Sends a message and waits for the reply. The reply is not verified.
-/// `timeout` applies to connecting, sending and receiving separately.
-pub fn request(addr: SocketAddr, message: &Message, timeout: Duration) -> io::Result<Message> {
-    let stream = TcpStream::connect_timeout(&addr, timeout)?;
-    set_timeouts(&stream, timeout)?;
+/// The reply may take longer than connecting, as the peer may have a large block
+/// to check, while an offline peer should be noticed quickly.
+pub fn request(
+    addr: SocketAddr,
+    message: &Message,
+    connect_timeout: Duration,
+    reply_timeout: Duration,
+) -> io::Result<Message> {
+    let stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
+    set_timeouts(&stream, reply_timeout)?;
     send(&stream, message)?;
     receive(&stream)
 }

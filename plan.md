@@ -87,8 +87,8 @@ PostQuantumSignature trait
 ML-DSA implementation
 ```
 
-- **Current:** Placeholder ML-DSA implementation for testing flow
-- **Future:** Replace internals with real ML-DSA library
+- **Phases 1-7:** Placeholder for testing the flow
+- **Since Phase 8:** Real ML-DSA
 
 > **Important:**
 >
@@ -275,7 +275,7 @@ Known limits:
 
 - Synced blocks are verified, but that they were approved is taken on the sender's word
 - 3 of 4 validators must be online
-- Validators listen on localhost only, because placeholder signatures can be forged
+- Validators listen on localhost only, because messages are signed but not yet encrypted
 
 ---
 
@@ -297,7 +297,7 @@ cargo test                                  # includes network partitions
 
 It checks for lost and duplicate trades and identical chains, and measures recovery time, RAM, disk use and trades per second.
 
-Results (development PC, placeholder signatures):
+Results (development PC, with the placeholder signatures of that time):
 
 | Run | Lost | Kills (all four at once) | Median / longest recovery | Peak RAM | Disk | Trades/s |
 |---|---|---|---|---|---|---|
@@ -316,48 +316,122 @@ Reliability tests:
 
 ---
 
-## Phase 8 - Performance Benchmarking
+## Phase 8 - Real ML-DSA Integration ✅
+
+All signatures are real ML-DSA-44 (FIPS 204): trades, proposals, votes and every other message. Only `crypto.rs` knows the algorithm.
+
+- **Library:** `aws-lc-rs` (AWS-LC). Building needs a C compiler; for ARM gateways, a cross compiler.
+- **Sizes:** signature 2420 bytes, public key 1312 bytes. The security level can be raised in `crypto.rs` (ML-DSA-65: 3309-byte signatures).
+- **Keys:** `keygen` creates `keys/<id>.key` (private, readable by its owner only) and `keys/<id>.pub`. A validator needs its own private key and everyone's public keys. Private keys must never be committed or shared.
+- **Startup:** the signatures of all saved trades are verified, not only the hashes.
+- **Encoding:** signatures are base64 text in the JSON. Lists of numbers were almost three times as large and slow enough to stall consensus.
+- **Timeouts** grow with each failed round (up to 5 times), so slow validators can still agree on a large block.
+
+Development results (all validators on one PC, not a benchmark): 5000 trades at 210 trades/s, 78 MB RAM and 34 MB disk per validator (6.7 KB per trade). All Phase 7 reliability tests pass with real signatures.
+
+---
+
+## Scalability Design
+
+Status: planned, not implemented yet.
+
+A single gateway validator is not expected to sustain 10,000 TPS. However, the overall network can scale toward that level by distributing validation across multiple validators and reducing on-chain transactions through settlement rollups and checkpoint-based pruning.
+
+### 1. Distributed validators
+
+| | |
+|---|---|
+| One validator | 100 TPS |
+| 100 validators, each handling its own 100 TPS | 10,000 TPS for the network |
+
+How it is built: the trades are divided among the validators, so that each handles only its own share. Today every validator checks and stores every trade, so this needs:
+
+- Assigning each gateway to a share of the network (for example by region)
+- A small group of validators per share, so that one failure does not stop it. The 100 TPS then counts per group.
+- Settlement between shares
+
+### 2. Gateway settlement rollups
+```
+100 gateways, each up to 100 TPS
+        |
+        v
+Settlement gateway checks and combines the trades
+        |
+        v
+Validators receive about 10 settlements
+        |
+        v
+One settlement block
+```
+
+A settlement record holds:
+
+- The energy totals per gateway
+- The number of trades and their Merkle root
+- The settlement period
+- The settlement gateway's ML-DSA signature
+
+How it is built: both gateways still sign every trade. The settlement gateway checks those signatures and keeps the signed trades, so any participant can prove a trade against the Merkle root or challenge a wrong total.
+
+### 3. Checkpoints, Merkle proofs and pruning
+```
+Blocks
+  |
+  v
+Checkpoint (signed by a majority of validators)
+  |
+  v
+Merkle root
+  |
+  v
+Old blocks pruned
+  |
+  v
+Proof kept
+```
+
+- Old trades can still be proven after pruning. Block headers and Merkle roots stay on the chain, and the Merkle path of each trade is saved before its block is pruned.
+- Archive nodes keep everything if regulations require it.
+- Duplicate protection keeps working after pruning.
+
+### 4. Configurable settlement interval
+
+Energy is measured continuously. The settlement interval is a setting (for example 1 minute, 5 minutes, 15 minutes or 1 hour), never a fixed value.
+
+`on-chain TPS = settlements per interval / interval in seconds`
+
+### Build order
+
+1. Settlement rollups with a configurable interval
+2. Checkpoints, Merkle proofs and pruning
+3. Distributed validators
+
+---
+
+## Phase 9 - Performance Benchmarking
 
 **Goal:**\
-Measure actual requirements.
+Measure actual requirements, with real signatures.
 
 Benchmark targets:
 
-- 100 TPS
-- 500 TPS
-- 1,000 TPS
-- 5,000 TPS
-- 10,000 TPS
+- One gateway validator: 100 TPS, with 1,000 TPS as the stretch goal
+- Whole network: 10,000 TPS (see Scalability Design)
+
+Results state both the on-chain settlements and the trades they represent.
 
 Metrics to measure:
 
 - Transactions per second (TPS)
+- Block creation time
+- Signature generation time
+- Signature verification time
+- Consensus latency
+- Catch-up time
 - CPU usage
 - RAM usage
-- Storage growth
-- Block creation time
-- Signature verification time
-- Network overhead
-
----
-
-## Phase 9 - Real Post-Quantum Integration
-
-Replace placeholder cryptography with production implementations.
-
-### ML-DSA
-
-Used for:
-
-- Transaction signatures
-- Block signatures
-- Validator identity
-
-### ML-KEM
-
-Used for:
-
-- Secure validator communication
+- Disk usage
+- Network bandwidth
 
 ---
 
@@ -379,6 +453,10 @@ Optimizations:
 - Batch transactions
 - Reduce network overhead
 
+### ML-KEM
+
+Encrypted communication between validators. Needed before they talk over a real network; until then they listen on localhost only.
+
 ---
 
 ## Future Research Features
@@ -387,9 +465,6 @@ Possible additions:
 
 - Dynamic validator selection
 - Offline transaction queue
-- Gateway-to-gateway settlement
-- Checkpoint pruning
-- Merkle proofs
 - Validator reputation
 - Fault tolerance
 - Byzantine consensus improvements
@@ -411,10 +486,11 @@ Possible additions:
 - ✅ Validator networking
 - ✅ Pending trades saved to disk
 - ✅ Multiple validator testing
+- ✅ Real ML-DSA signatures
 
 ### Next
 
-- ➡️ **Phase 8:** Performance benchmarking
+- ➡️ **Phase 9:** Performance benchmarking
 
 ---
 
