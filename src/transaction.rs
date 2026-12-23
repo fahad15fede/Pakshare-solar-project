@@ -14,8 +14,8 @@ pub struct Transaction {
     pub timestamp: String,
 
     pub seller_signature: Vec<u8>,
-    // The buyer's confirmation. Optional only during early development;
-    // the final design requires both signatures.
+    // The buyer's confirmation. While this is None the transaction is only an
+    // offer, and validators reject it.
     pub buyer_signature: Option<Vec<u8>>,
 }
 

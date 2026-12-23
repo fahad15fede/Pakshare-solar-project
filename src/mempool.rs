@@ -46,6 +46,7 @@ impl Mempool {
         &self.pending
     }
 
+    #[cfg(test)]
     pub fn size(&self) -> usize {
         self.pending.len()
     }

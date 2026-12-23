@@ -77,7 +77,9 @@ impl Blockchain {
         Ok(())
     }
 
-    fn check(&self, block: &Block) -> Result<(), BlockError> {
+    /// Checks that a block fits on top of the chain: height, link, hashes and
+    /// no repeated transactions. Does not check transaction signatures.
+    pub fn check(&self, block: &Block) -> Result<(), BlockError> {
         if block.transactions.is_empty() {
             return Err(BlockError::Empty);
         }
@@ -108,7 +110,8 @@ impl Blockchain {
         self.blocks.push(block);
     }
 
-    fn tip_hash(&self) -> String {
+    /// Hash of the newest block, or all zeros if there is none.
+    pub fn tip_hash(&self) -> String {
         match self.blocks.last() {
             Some(block) => block.block_hash.clone(),
             None => "0".repeat(64),

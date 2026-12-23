@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
-use crate::block::Block;
+use crate::block::{Block, BlockError};
 use crate::blockchain::{Blockchain, ChainError};
+use crate::consensus::{Proposal, ValidatorSet, Vote};
 use crate::crypto::MLDSA;
 use crate::mempool::Mempool;
 use crate::storage::StorageError;
@@ -19,6 +20,7 @@ pub enum ValidationError {
     UnknownParticipant(String),
     SameParticipant,
     InvalidSellerSignature,
+    MissingBuyerSignature,
     InvalidBuyerSignature,
 }
 
@@ -30,6 +32,7 @@ impl fmt::Display for ValidationError {
             Self::UnknownParticipant(id) => write!(f, "unknown participant: {id}"),
             Self::SameParticipant => write!(f, "seller and buyer are the same"),
             Self::InvalidSellerSignature => write!(f, "invalid seller signature"),
+            Self::MissingBuyerSignature => write!(f, "not confirmed by the buyer"),
             Self::InvalidBuyerSignature => write!(f, "invalid buyer signature"),
         }
     }
@@ -37,7 +40,35 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+/// Why a validator voted against a proposed block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalError {
+    NotLeader { expected: String, found: String },
+    TooManyTransactions { limit: usize, found: usize },
+    Block(BlockError),
+    Transaction { id: String, error: ValidationError },
+}
+
+impl fmt::Display for ProposalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotLeader { expected, found } => {
+                write!(f, "proposed by {found}, but the leader is {expected}")
+            }
+            Self::TooManyTransactions { limit, found } => {
+                write!(f, "{found} transactions, but the limit is {limit}")
+            }
+            Self::Block(e) => write!(f, "{e}"),
+            Self::Transaction { id, error } => write!(f, "transaction {id}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProposalError {}
+
 pub struct Validator {
+    id: String,
+    validators: ValidatorSet,
     // Known gateways and the key used to verify each one's signatures.
     participants: HashMap<String, MLDSA>,
     pub mempool: Mempool,
@@ -47,8 +78,14 @@ pub struct Validator {
 
 impl Validator {
     /// Starts a validator, recovering any chain saved in `blocks_dir`.
-    pub fn open(blocks_dir: &Path) -> Result<Self, StorageError> {
+    pub fn open(
+        id: String,
+        validators: ValidatorSet,
+        blocks_dir: &Path,
+    ) -> Result<Self, StorageError> {
         Ok(Validator {
+            id,
+            validators,
             participants: HashMap::new(),
             mempool: Mempool::new(),
             chain: Blockchain::open(blocks_dir)?,
@@ -62,33 +99,84 @@ impl Validator {
 
     /// Validates a transaction and, if accepted, adds it to the mempool.
     pub fn submit(&mut self, tx: Transaction) -> Result<(), ValidationError> {
-        self.validate(&tx)?;
+        if self.chain.contains_transaction(&tx.id) || self.mempool.contains(&tx.id) {
+            return Err(ValidationError::DuplicateTransaction);
+        }
+        self.check_transaction(&tx)?;
         if !self.mempool.add_transaction(tx) {
             return Err(ValidationError::DuplicateTransaction);
         }
         Ok(())
     }
 
-    /// Moves the oldest pending transactions, up to the block limit, into a new
-    /// block and adds it to the chain. If that fails they stay pending.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Proposes a block of the oldest pending transactions, up to the block
+    /// limit. Changes nothing: the block is added by `commit` once approved.
     /// Returns None if nothing is pending.
-    pub fn create_block(&mut self) -> Result<Option<Block>, ChainError> {
+    pub fn propose(&self) -> Option<Proposal> {
         let pending = self.mempool.pending();
         let count = pending.len().min(self.max_block_transactions);
         if count == 0 {
-            return Ok(None);
+            return None;
         }
-        let block = self.chain.build_next(pending[..count].to_vec());
-        self.chain.append(block.clone())?;
-        self.mempool.remove_committed(&block.transactions);
-        Ok(Some(block))
+        Some(Proposal {
+            leader_id: self.id.clone(),
+            block: self.chain.build_next(pending[..count].to_vec()),
+        })
     }
 
-    // Cheap rules run first; signature verification is the expensive step.
-    fn validate(&self, tx: &Transaction) -> Result<(), ValidationError> {
-        if self.mempool.contains(&tx.id) || self.chain.contains_transaction(&tx.id) {
-            return Err(ValidationError::DuplicateTransaction);
+    pub fn vote(&self, proposal: &Proposal) -> Vote {
+        Vote {
+            validator_id: self.id.clone(),
+            block_hash: proposal.block.block_hash.clone(),
+            result: self.verify_proposal(proposal),
         }
+    }
+
+    /// Adds an approved block to the chain and drops its transactions from the
+    /// mempool. If that fails they stay pending.
+    pub fn commit(&mut self, block: Block) -> Result<(), ChainError> {
+        self.chain.append(block.clone())?;
+        self.mempool.remove_committed(&block.transactions);
+        Ok(())
+    }
+
+    fn verify_proposal(&self, proposal: &Proposal) -> Result<(), ProposalError> {
+        let block = &proposal.block;
+
+        let leader = self.validators.leader(block.height);
+        if proposal.leader_id != leader {
+            return Err(ProposalError::NotLeader {
+                expected: leader.to_string(),
+                found: proposal.leader_id.clone(),
+            });
+        }
+        if block.transactions.len() > self.max_block_transactions {
+            return Err(ProposalError::TooManyTransactions {
+                limit: self.max_block_transactions,
+                found: block.transactions.len(),
+            });
+        }
+        self.chain.check(block).map_err(ProposalError::Block)?;
+
+        // Checked here even if the transaction is also in our mempool, because
+        // the leader's copy may differ from ours.
+        for tx in &block.transactions {
+            self.check_transaction(tx)
+                .map_err(|error| ProposalError::Transaction {
+                    id: tx.id.clone(),
+                    error,
+                })?;
+        }
+        Ok(())
+    }
+
+    // Checks everything except duplicates. Cheap rules run first; signature
+    // verification is the expensive step.
+    fn check_transaction(&self, tx: &Transaction) -> Result<(), ValidationError> {
         if tx.energy_wh == 0 {
             return Err(ValidationError::ZeroEnergy);
         }
@@ -102,12 +190,11 @@ impl Validator {
         if !tx.verify_seller(seller_key) {
             return Err(ValidationError::InvalidSellerSignature);
         }
-        // TODO: reject None before Phase 5. Without the buyer's signature a
-        // transaction is only an offer, not a completed trade.
-        if tx.verify_buyer(buyer_key) == Some(false) {
-            return Err(ValidationError::InvalidBuyerSignature);
+        match tx.verify_buyer(buyer_key) {
+            Some(true) => Ok(()),
+            Some(false) => Err(ValidationError::InvalidBuyerSignature),
+            None => Err(ValidationError::MissingBuyerSignature),
         }
-        Ok(())
     }
 
     fn participant(&self, id: &str) -> Result<&MLDSA, ValidationError> {
@@ -128,14 +215,28 @@ mod tests {
     }
 
     fn validator(dir: &TestDir) -> Validator {
-        let mut v = Validator::open(&dir.0).unwrap();
+        let validators = ValidatorSet::new(vec!["V".to_string()]).unwrap();
+        let mut v = Validator::open("V".to_string(), validators, &dir.0).unwrap();
         v.register(key("A"));
         v.register(key("B"));
         v
     }
 
+    // The only validator, so its own proposal needs no other votes.
+    fn create_block(v: &mut Validator) -> Result<Option<Block>, ChainError> {
+        let Some(proposal) = v.propose() else {
+            return Ok(None);
+        };
+        assert_eq!(v.vote(&proposal).result, Ok(()));
+        v.commit(proposal.block.clone())?;
+        Ok(Some(proposal.block))
+    }
+
     fn tx(seller: &str, buyer: &str, energy_wh: u64, signer: &str) -> Transaction {
-        Transaction::new(seller.to_string(), buyer.to_string(), energy_wh, &key(signer))
+        let mut tx =
+            Transaction::new(seller.to_string(), buyer.to_string(), energy_wh, &key(signer));
+        tx.buyer_signature = Some(key(buyer).sign(&tx.signing_data()));
+        tx
     }
 
     fn assert_rejected(tx: Transaction, expected: ValidationError) {
@@ -197,11 +298,10 @@ mod tests {
     }
 
     #[test]
-    fn accepts_trade_signed_by_both_gateways() {
+    fn rejects_trade_not_confirmed_by_buyer() {
         let mut t = tx("A", "B", 500, "A");
-        t.buyer_signature = Some(key("B").sign(&t.signing_data()));
-        let dir = TestDir::new();
-        assert_eq!(validator(&dir).submit(t), Ok(()));
+        t.buyer_signature = None;
+        assert_rejected(t, ValidationError::MissingBuyerSignature);
     }
 
     #[test]
@@ -225,20 +325,20 @@ mod tests {
     fn block_takes_pending_transactions() {
         let dir = TestDir::new();
         let mut v = validator(&dir);
-        assert!(v.create_block().unwrap().is_none());
+        assert!(create_block(&mut v).unwrap().is_none());
 
         let t = tx("A", "B", 500, "A");
         v.submit(t.clone()).unwrap();
         v.submit(tx("B", "A", 200, "B")).unwrap();
 
-        let block = v.create_block().unwrap().unwrap();
+        let block = create_block(&mut v).unwrap().unwrap();
         assert_eq!(block.transactions.len(), 2);
         assert_eq!(block.transactions[0].id, t.id);
         assert_eq!(v.chain.block_count(), 1);
         assert_eq!(v.mempool.size(), 0);
 
         assert_eq!(v.submit(t), Err(ValidationError::DuplicateTransaction));
-        assert!(v.create_block().unwrap().is_none());
+        assert!(create_block(&mut v).unwrap().is_none());
     }
 
     #[test]
@@ -253,7 +353,7 @@ mod tests {
 
         let mut committed = Vec::new();
         let mut sizes = Vec::new();
-        while let Some(block) = v.create_block().unwrap() {
+        while let Some(block) = create_block(&mut v).unwrap() {
             sizes.push(block.transactions.len());
             committed.extend(block.transactions.into_iter().map(|t| t.id));
         }
@@ -267,7 +367,7 @@ mod tests {
         let t = tx("A", "B", 500, "A");
         let mut v = validator(&dir);
         v.submit(t.clone()).unwrap();
-        v.create_block().unwrap();
+        create_block(&mut v).unwrap();
         drop(v);
 
         let mut v = validator(&dir);
@@ -282,11 +382,11 @@ mod tests {
         v.submit(tx("A", "B", 500, "A")).unwrap();
 
         std::fs::remove_dir_all(&dir.0).unwrap();
-        assert!(matches!(v.create_block(), Err(ChainError::Storage(_))));
+        assert!(matches!(create_block(&mut v), Err(ChainError::Storage(_))));
         assert_eq!((v.chain.block_count(), v.mempool.size()), (0, 1));
 
         std::fs::create_dir(&dir.0).unwrap();
-        assert!(v.create_block().unwrap().is_some());
+        assert!(create_block(&mut v).unwrap().is_some());
         assert_eq!((v.chain.block_count(), v.mempool.size()), (1, 0));
     }
 }

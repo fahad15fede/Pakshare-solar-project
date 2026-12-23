@@ -4,6 +4,7 @@ pub trait PostQuantumSignature {
 }
 
 
+#[derive(Debug, Clone)]
 pub struct MLDSA {
     pub public_key_id: String,
 }

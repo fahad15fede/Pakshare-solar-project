@@ -52,7 +52,7 @@ Transaction
 ├── energy_wh
 ├── timestamp
 ├── seller_signature
-└── buyer_signature (optional only during prototype testing, mandatory in final design)
+└── buyer_signature (mandatory)
 ```
 
 Features:
@@ -70,9 +70,7 @@ The final design uses two-party gateway confirmation:
 - Buyer gateway confirms the purchase.
 - Validators verify both signatures.
 
-For early development phases, one signature (the seller's) may be used temporarily to test the pipeline.
-
-A transaction without buyer confirmation is only an offer, not a completed energy trade. Before Phase 5 (consensus), validators must reject transactions with no buyer signature.
+A transaction without buyer confirmation is only an offer, not a completed energy trade. Validators reject transactions with no buyer signature.
 
 ### Post-Quantum Cryptography Layer ✅
 
@@ -126,7 +124,7 @@ Check transaction rules
 Checks:
 
 - Valid seller signature
-- Valid buyer signature (checked if present; required in the final design)
+- Valid buyer signature
 - Positive energy amount
 - Unique transaction ID
 - Valid participants
@@ -202,26 +200,31 @@ Requirements:
 
 ---
 
-## Phase 5 - Rotating Leader Consensus
+## Phase 5 - Rotating Leader Consensus ✅
 
 **Goal:**\
 Add lightweight permissioned consensus.
 
-Validator model:
+Validators:
 
-- Gateway A
-- Gateway B
-- Gateway C
-- Gateway D
+- Validator_A
+- Validator_B
+- Validator_C
+- Validator_D
 
-Leader rotation:
+Leader rotation: `height % validator_count`
 
-- **Round 1:** Gateway A leader
-- **Round 2:** Gateway B leader
-- **Round 3:** Gateway C leader
+- **Block 0:** Validator_A leader
+- **Block 1:** Validator_B leader
+- **Block 2:** Validator_C leader
+- **Block 3:** Validator_D leader
+- **Block 4:** Validator_A leader again
 
-Implement:
+Block approval: more than half of all validators (3 of 4).
 
+Implemented (simulated in one process):
+
+- Buyer signature mandatory
 - Validator registry
 - Leader selection
 - Block proposal
@@ -232,6 +235,7 @@ Initial assumptions:
 
 - Trusted validators
 - No Byzantine handling initially
+- No offline handling: if a leader cannot propose a valid block, the chain waits
 
 ---
 
@@ -252,6 +256,12 @@ Messages:
 - `BlockProposal`
 - `VoteMessage`
 - `SyncRequest`
+
+Requirements carried over from Phase 5:
+
+- Sign proposals and votes, and verify them on receipt
+- Let a validator that is behind fetch missing blocks
+- Handle an offline or stuck leader
 
 ---
 
@@ -365,10 +375,11 @@ Possible additions:
 - ✅ Transaction validation + Mempool
 - ✅ Block system
 - ✅ Blockchain storage
+- ✅ Rotating leader consensus (simulated)
 
 ### Next
 
-- ➡️ **Phase 5:** Rotating leader consensus (first make the buyer signature mandatory)
+- ➡️ **Phase 6:** Validator networking
 
 ---
 
