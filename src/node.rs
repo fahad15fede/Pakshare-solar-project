@@ -96,10 +96,8 @@ impl Node {
         dir: &Path,
         config: NodeConfig,
     ) -> Result<Self, StorageError> {
-        let mut validator = Validator::open(validators.clone(), dir)?;
-        for gateway in gateways {
-            validator.register(gateway);
-        }
+        let validator = Validator::open(validators.clone(), gateways, dir)?;
+        let pending = validator.mempool.size();
         listener.set_nonblocking(true).map_err(|source| StorageError::Io {
             path: dir.to_path_buf(),
             source,
@@ -119,7 +117,10 @@ impl Node {
             }),
             stop: AtomicBool::new(false),
         });
-        shared.log(format!("started with {} block(s)", shared.block_count()));
+        shared.log(format!(
+            "started with {} block(s), {pending} pending trade(s)",
+            shared.block_count()
+        ));
 
         let (server, runner) = (shared.clone(), shared.clone());
         let threads = vec![
@@ -260,16 +261,21 @@ impl Shared {
 
     fn on_transaction(&self, message: &Message) -> Result<Message, String> {
         let from_validator = self.validators.key(&message.sender);
-        let tx: Transaction = {
+        let save = {
             let mut state = self.state();
             let key = from_validator.or_else(|| state.validator.gateway_key(&message.sender));
             if !message.verify(key.ok_or("unknown sender")?) {
                 return Err("invalid message signature".to_string());
             }
-            let tx: Transaction = read(message)?;
-            state.validator.submit(tx.clone()).map_err(|e| e.to_string())?;
-            tx
+            let submitted = state.validator.begin_submit(read(message)?);
+            submitted.map_err(|e| e.to_string())?
         };
+        // The slow disk write happens without the lock, so voting goes on.
+        let written = save.write();
+        let tx = save.tx.clone();
+        let finished = self.state().validator.finish_submit(save, written);
+        finished.map_err(|e| e.to_string())?;
+
         // Only the first validator passes it on, so messages do not circulate.
         if from_validator.is_none() {
             self.broadcast(self.message(MessageType::Transaction, &tx));
@@ -588,6 +594,7 @@ mod tests {
         nodes: [Option<Node>; 4],
         peers: Vec<Peer>,
         dir: TestDir,
+        submitted: Mutex<Vec<String>>,
     }
 
     impl Cluster {
@@ -597,7 +604,12 @@ mod tests {
         }
 
         fn start_in(dir: TestDir, running: &[usize]) -> Self {
-            let listeners = IDS.map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+            // Every test gets its own loopback address (Linux accepts all of
+            // 127.0.0.0/8). On a shared one, another test could take over the
+            // port of an offline validator and pose as it.
+            let [a, b, c, ..] = *uuid::Uuid::new_v4().as_bytes();
+            let ip = std::net::Ipv4Addr::new(127, a, b, c.clamp(1, 254));
+            let listeners = IDS.map(|_| TcpListener::bind((ip, 0)).unwrap());
             let peers = IDS
                 .iter()
                 .zip(&listeners)
@@ -610,6 +622,7 @@ mod tests {
                 nodes: [None, None, None, None],
                 peers,
                 dir,
+                submitted: Mutex::new(Vec::new()),
             };
             for (i, listener) in listeners.into_iter().enumerate() {
                 if running.contains(&i) {
@@ -645,6 +658,7 @@ mod tests {
         }
 
         fn submit(&self, i: usize, tx: &Transaction) -> Ack {
+            self.submitted.lock().unwrap().push(tx.id.clone());
             submit_transaction(&self.peers[i], &set(), tx, &key("A"), TIMEOUT).unwrap()
         }
 
@@ -668,7 +682,20 @@ mod tests {
                 .running()
                 .map(|n| n.shared.state().validator.chain.tip_hash())
                 .collect();
-            assert!(tips.iter().all(|t| *t == tips[0]), "chains differ");
+            if tips.iter().any(|t| *t != tips[0]) {
+                let submitted = self.submitted.lock().unwrap();
+                for node in self.running() {
+                    let state = node.shared.state();
+                    let blocks = state.validator.chain.blocks_from(0, usize::MAX);
+                    let foreign = blocks
+                        .iter()
+                        .flat_map(|b| &b.transactions)
+                        .filter(|tx| !submitted.contains(&tx.id))
+                        .count();
+                    eprintln!("{} blocks, {foreign} trades not from this test", blocks.len());
+                }
+                panic!("chains differ");
+            }
             assert!(self.running().all(|n| n.block_count() == count));
         }
     }
@@ -732,15 +759,26 @@ mod tests {
     }
 
     #[test]
+    fn accepted_trade_survives_a_restart() {
+        // Only V0 is running, so nobody else can have the trade.
+        let mut cluster = Cluster::start(&[0]);
+        assert!(cluster.submit(0, &trade(1)).accepted);
+        cluster.nodes[0] = None;
+
+        for i in [1, 2, 3] {
+            cluster.restart(i);
+        }
+        cluster.restart(0);
+        cluster.wait_for(1);
+    }
+
+    #[test]
     fn replacement_leader_repeats_a_block_that_may_be_approved() {
         // V0 proposed a block that V0, V2 and V3 approved. V0 saved it, then
         // went offline before telling anyone.
         let dir = TestDir::new();
         let open = |id: &str| {
-            let mut v = Validator::open(set(), &dir.0.join(id)).unwrap();
-            v.register(key("A"));
-            v.register(key("B"));
-            v
+            Validator::open(set(), vec![key("A"), key("B")], &dir.0.join(id)).unwrap()
         };
         let mut v0 = open("V0");
         let block = v0.chain.build_next(vec![trade(1)]);

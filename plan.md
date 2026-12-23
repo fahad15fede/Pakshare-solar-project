@@ -144,6 +144,7 @@ Features:
 - Remove committed transactions
 - Reject duplicates
 - Track pending transactions
+- Save each pending transaction to disk (`pending/`) before accepting it, and recover it after a crash
 
 ---
 
@@ -272,29 +273,43 @@ Implemented:
 
 Known limits:
 
-- Pending trades are only in memory, so a trade can be lost if its validator crashes right after accepting it
 - Synced blocks are verified, but that they were approved is taken on the sender's word
 - 3 of 4 validators must be online
 - Validators listen on localhost only, because placeholder signatures can be forged
 
 ---
 
-## Phase 7 - Multiple Validator Testing
+## Phase 7 - Multiple Validator Testing (in progress)
 
 **Goal:**\
 Run multiple validator nodes locally.
 
-Topology:
+Topology: four validator processes, each connected to all others.
+
+Test command (data goes to `stress/`, deleted if the run passes):
 ```
-Validator 1 ── Validator 2 ── Validator 3 ── Validator 4
+cargo run --release -- stress 5000          # speed, no failures
+cargo run --release -- stress 5000 --kill   # random kills, killed leaders, all four at once
 ```
 
-Tests:
+It checks for lost and duplicate trades and identical chains, and measures recovery time, RAM, disk use and trades per second.
 
-- Block propagation
-- Leader rotation
-- Voting
-- Synchronization
+Results (development PC, placeholder signatures):
+
+| Run | Lost | Kills (all four at once) | Median / longest recovery | Peak RAM | Disk | Trades/s |
+|---|---|---|---|---|---|---|
+| 1000 | 0 | - | - | 16 MB | 1.0 MB | 159 |
+| 5000 | 0 | - | - | 28 MB | 4.8 MB | 267 |
+| 1000 with kills | 0 | 42 (10) | 0.04 s / 0.53 s | 6 MB | 1.0 MB | - |
+| 5000 with kills | 0 | 38 (9) | 0.05 s / 0.20 s | 15 MB | 4.8 MB | - |
+
+RAM and disk are per validator. These are not benchmarks: all validators share one disk, and real ML-DSA signatures are much larger.
+
+Still to test:
+
+- Validators cut off from each other while still running
+- Long outages with many missed blocks
+- A full disk
 
 ---
 
@@ -391,10 +406,11 @@ Possible additions:
 - ✅ Blockchain storage
 - ✅ Rotating leader consensus
 - ✅ Validator networking
+- ✅ Pending trades saved to disk
 
 ### Next
 
-- ➡️ **Phase 7:** Multiple validator testing
+- ➡️ **Phase 7:** Multiple validator testing (kill and recovery tests pass)
 
 ---
 

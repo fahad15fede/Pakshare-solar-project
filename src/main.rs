@@ -6,6 +6,7 @@ mod mempool;
 mod network;
 mod node;
 mod storage;
+mod stress;
 mod transaction;
 mod validator;
 
@@ -25,12 +26,17 @@ const BLOCKS_DIR: &str = "blocks";
 const VALIDATORS: [&str; 4] = ["Validator_A", "Validator_B", "Validator_C", "Validator_D"];
 const GATEWAYS: [&str; 2] = ["Gateway_A", "Gateway_B"];
 // Validators listen on this port and the ones after it, on this machine only.
-const FIRST_PORT: u16 = 7001;
+// PAKSHARE_FIRST_PORT overrides it.
+const DEFAULT_FIRST_PORT: u16 = 7001;
 
 const USAGE: &str = "Usage:
   Pakshare-solar                         run a demo with all four validators
   Pakshare-solar node <validator>        run one validator, e.g. Validator_A
-  Pakshare-solar trade <Wh> [validator]  send a trade from Gateway_A to Gateway_B";
+  Pakshare-solar trade <Wh> [validator]  send a trade from Gateway_A to Gateway_B
+  Pakshare-solar stress <trades> [--kill]
+                                         send many trades to four processes and check
+                                         that none are lost, optionally killing
+                                         validators at random";
 
 fn main() -> ExitCode {
     match run() {
@@ -52,6 +58,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         ["trade", energy_wh] => send_trade(energy_wh.parse()?, 0),
         ["trade", energy_wh, id] => send_trade(energy_wh.parse()?, validator_index(id)?),
+        ["stress", trades] => stress(trades.parse()?, false),
+        ["stress", trades, "--kill"] => stress(trades.parse()?, true),
         _ => Err(USAGE.into()),
     }
 }
@@ -115,7 +123,18 @@ fn start_node(index: usize) -> Result<Node, Box<dyn Error>> {
     Ok(node)
 }
 
-fn send_trade(energy_wh: u64, validator: usize) -> Result<(), Box<dyn Error>> {
+fn stress(trades: usize, kill: bool) -> Result<(), Box<dyn Error>> {
+    let setup = stress::Setup {
+        validators: validator_set()?,
+        peers: (0..VALIDATORS.len()).map(peer).collect(),
+        gateway: key(GATEWAYS[0]),
+        new_trade,
+    };
+    stress::run(&setup, trades, kill)
+}
+
+/// A trade from Gateway_A to Gateway_B, signed by both.
+fn new_trade(energy_wh: u64) -> Transaction {
     let [seller, buyer] = GATEWAYS.map(key);
     let mut tx = Transaction::new(
         seller.public_key_id.clone(),
@@ -124,10 +143,14 @@ fn send_trade(energy_wh: u64, validator: usize) -> Result<(), Box<dyn Error>> {
         &seller,
     );
     tx.buyer_signature = Some(buyer.sign(&tx.signing_data()));
+    tx
+}
 
+fn send_trade(energy_wh: u64, validator: usize) -> Result<(), Box<dyn Error>> {
+    let tx = new_trade(energy_wh);
     let peer = peer(validator);
     let timeout = Duration::from_secs(5);
-    let ack = submit_transaction(&peer, &validator_set()?, &tx, &seller, timeout)
+    let ack = submit_transaction(&peer, &validator_set()?, &tx, &key(GATEWAYS[0]), timeout)
         .map_err(|e| format!("{}: {e}", peer.id))?;
     match ack.reason {
         None => println!("Trade of {energy_wh} Wh accepted by {}", peer.id),
@@ -150,8 +173,15 @@ fn validator_set() -> Result<ValidatorSet, consensus::ValidatorSetError> {
 fn peer(index: usize) -> Peer {
     Peer {
         id: VALIDATORS[index].to_string(),
-        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, FIRST_PORT + index as u16)),
+        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, first_port() + index as u16)),
     }
+}
+
+fn first_port() -> u16 {
+    std::env::var("PAKSHARE_FIRST_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(DEFAULT_FIRST_PORT)
 }
 
 fn key(id: &str) -> MLDSA {

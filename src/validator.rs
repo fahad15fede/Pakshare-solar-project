@@ -6,7 +6,7 @@ use crate::block::{Block, BlockError};
 use crate::blockchain::{Blockchain, ChainError};
 use crate::consensus::{Ballot, NewRound, Proposal, ValidatorSet, Vote};
 use crate::crypto::MLDSA;
-use crate::mempool::Mempool;
+use crate::mempool::{Mempool, PendingSave};
 use crate::storage::{StorageError, read_json, write_atomic};
 use crate::transaction::Transaction;
 
@@ -16,24 +16,28 @@ pub const MAX_TRANSACTIONS_PER_BLOCK: usize = 100;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
     DuplicateTransaction,
+    StillSaving,
     ZeroEnergy,
     UnknownParticipant(String),
     SameParticipant,
     InvalidSellerSignature,
     MissingBuyerSignature,
     InvalidBuyerSignature,
+    Storage(String),
 }
 
 impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateTransaction => write!(f, "duplicate transaction ID"),
+            Self::StillSaving => write!(f, "transaction is still being saved, try again"),
             Self::ZeroEnergy => write!(f, "energy must be above 0 Wh"),
             Self::UnknownParticipant(id) => write!(f, "unknown participant: {id}"),
             Self::SameParticipant => write!(f, "seller and buyer are the same"),
             Self::InvalidSellerSignature => write!(f, "invalid seller signature"),
             Self::MissingBuyerSignature => write!(f, "not confirmed by the buyer"),
             Self::InvalidBuyerSignature => write!(f, "invalid buyer signature"),
+            Self::Storage(e) => write!(f, "could not save the transaction: {e}"),
         }
     }
 }
@@ -86,38 +90,92 @@ pub struct Validator {
 }
 
 impl Validator {
-    /// Starts a validator, recovering any chain and vote saved in `dir`.
-    pub fn open(validators: ValidatorSet, dir: &Path) -> Result<Self, StorageError> {
+    /// Starts a validator, recovering the chain, the last vote and the pending
+    /// transactions saved in `dir`. `gateways` are the known participants.
+    pub fn open(
+        validators: ValidatorSet,
+        gateways: Vec<MLDSA>,
+        dir: &Path,
+    ) -> Result<Self, StorageError> {
         let ballot_path = dir.join("vote_state.json");
-        Ok(Validator {
+        let mut validator = Validator {
             validators,
             ballot: read_json(&ballot_path)?.unwrap_or_default(),
             ballot_path,
-            participants: HashMap::new(),
-            mempool: Mempool::new(),
+            participants: gateways
+                .into_iter()
+                .map(|key| (key.public_key_id.clone(), key))
+                .collect(),
+            mempool: Mempool::open(&dir.join("pending"))?,
             chain: Blockchain::open(dir)?,
             max_block_transactions: MAX_TRANSACTIONS_PER_BLOCK,
-        })
+        };
+        validator.check_recovered()?;
+        Ok(validator)
     }
 
-    pub fn register(&mut self, key: MLDSA) {
-        self.participants.insert(key.public_key_id.clone(), key);
+    fn check_recovered(&mut self) -> Result<(), StorageError> {
+        // Left over if we stopped between saving a block and tidying up.
+        let committed: Vec<Transaction> = self
+            .mempool
+            .pending()
+            .iter()
+            .filter(|tx| self.chain.contains_transaction(&tx.id))
+            .cloned()
+            .collect();
+        self.mempool.remove_committed(&committed);
+
+        // A damaged transaction would make every block we propose invalid.
+        for tx in self.mempool.pending() {
+            self.check_transaction(tx).map_err(|e| StorageError::InvalidFile {
+                path: self.mempool.file_of(&tx.id).unwrap_or_default(),
+                reason: e.to_string(),
+            })?;
+        }
+        Ok(())
     }
 
     pub fn gateway_key(&self, id: &str) -> Option<&MLDSA> {
         self.participants.get(id)
     }
 
-    /// Validates a transaction and, if accepted, adds it to the mempool.
+    /// Validates a transaction, saves it and adds it to the mempool.
+    #[cfg(test)]
     pub fn submit(&mut self, tx: Transaction) -> Result<(), ValidationError> {
+        let save = self.begin_submit(tx)?;
+        let written = save.write();
+        self.finish_submit(save, written)
+    }
+
+    /// First step of accepting a transaction: validates it. The caller then
+    /// calls `PendingSave::write`, without holding any lock on the validator,
+    /// and passes the result to `finish_submit`.
+    pub fn begin_submit(&mut self, tx: Transaction) -> Result<PendingSave, ValidationError> {
         if self.chain.contains_transaction(&tx.id) || self.mempool.contains(&tx.id) {
             return Err(ValidationError::DuplicateTransaction);
         }
-        self.check_transaction(&tx)?;
-        if !self.mempool.add_transaction(tx) {
-            return Err(ValidationError::DuplicateTransaction);
+        // Not reported as a duplicate, since it could still be lost.
+        if self.mempool.is_saving(&tx.id) {
+            return Err(ValidationError::StillSaving);
         }
-        Ok(())
+        self.check_transaction(&tx)?;
+        Ok(self.mempool.begin_save(tx))
+    }
+
+    /// Last step. Once this returns Ok, the transaction is on disk and
+    /// survives a crash.
+    pub fn finish_submit(
+        &mut self,
+        save: PendingSave,
+        written: Result<(), StorageError>,
+    ) -> Result<(), ValidationError> {
+        // Another validator's block may have included it in the meantime.
+        let committed = self.chain.contains_transaction(&save.tx.id);
+        self.mempool.finish_save(save, written.is_ok() && !committed);
+        if committed {
+            return Ok(());
+        }
+        written.map_err(|e| ValidationError::Storage(e.to_string()))
     }
 
     /// Builds a block of the oldest pending transactions, up to the block
@@ -297,10 +355,7 @@ mod tests {
 
     fn validator(dir: &TestDir) -> Validator {
         let validators = ValidatorSet::new(vec![key("V")]).unwrap();
-        let mut v = Validator::open(validators, &dir.0).unwrap();
-        v.register(key("A"));
-        v.register(key("B"));
-        v
+        Validator::open(validators, vec![key("A"), key("B")], &dir.0).unwrap()
     }
 
     // The only validator, so its own proposal needs no other votes.
@@ -474,10 +529,8 @@ mod tests {
     // One of four validators, so that rounds have different leaders.
     fn voter(dir: &TestDir) -> Validator {
         let keys = ["V0", "V1", "V2", "V3"].map(key).to_vec();
-        let mut v = Validator::open(ValidatorSet::new(keys).unwrap(), &dir.0).unwrap();
-        v.register(key("A"));
-        v.register(key("B"));
-        v
+        let gateways = vec![key("A"), key("B")];
+        Validator::open(ValidatorSet::new(keys).unwrap(), gateways, &dir.0).unwrap()
     }
 
     fn proposal(v: &Validator, round: u64, tx: Transaction) -> Proposal {
@@ -556,5 +609,108 @@ mod tests {
         assert!(!v.has_work());
         let next = proposal(&v, 0, tx("A", "B", 2, "A"));
         assert_eq!(v.accept("V1", &next), Ok(()));
+    }
+
+    #[test]
+    fn pending_transactions_survive_restart_in_order() {
+        let dir = TestDir::new();
+        let mut v = validator(&dir);
+        // More than ten, so that sorting file names as text would fail.
+        let txs: Vec<_> = (1..=12).map(|wh| tx("A", "B", wh, "A")).collect();
+        for t in &txs {
+            v.submit(t.clone()).unwrap();
+        }
+        drop(v);
+
+        let mut v = validator(&dir);
+        let ids = |v: &Validator| -> Vec<String> {
+            v.mempool.pending().iter().map(|t| t.id.clone()).collect()
+        };
+        assert_eq!(ids(&v), txs.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+        assert_eq!(v.submit(txs[0].clone()), Err(ValidationError::DuplicateTransaction));
+
+        let new = tx("A", "B", 13, "A");
+        v.submit(new.clone()).unwrap();
+        assert_eq!(ids(&validator(&dir)).last(), Some(&new.id));
+
+        create_block(&mut v).unwrap().unwrap();
+        assert_eq!(validator(&dir).mempool.size(), 0);
+    }
+
+    #[test]
+    fn transaction_counts_only_once_saved() {
+        let dir = TestDir::new();
+        let mut v = validator(&dir);
+        let t = tx("A", "B", 500, "A");
+        let save = v.begin_submit(t.clone()).unwrap();
+        assert_eq!(v.submit(t.clone()), Err(ValidationError::StillSaving));
+        assert_eq!(v.mempool.size(), 0);
+        let written = save.write();
+        assert_eq!(v.finish_submit(save, written), Ok(()));
+        assert_eq!(v.submit(t), Err(ValidationError::DuplicateTransaction));
+    }
+
+    #[test]
+    fn transaction_committed_while_saving_does_not_stay_pending() {
+        let dir = TestDir::new();
+        let mut v = validator(&dir);
+        let t = tx("A", "B", 500, "A");
+        let save = v.begin_submit(t.clone()).unwrap();
+        let written = save.write();
+        v.commit(v.chain.build_next(vec![t])).unwrap();
+        assert_eq!(v.finish_submit(save, written), Ok(()));
+        assert_eq!(v.mempool.size(), 0);
+        assert_eq!(std::fs::read_dir(dir.0.join("pending")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unfinished_file_is_removed_on_start() {
+        let dir = TestDir::new();
+        drop(validator(&dir));
+        std::fs::write(dir.0.join("pending/7.json.tmp"), "").unwrap();
+        assert_eq!(validator(&dir).mempool.size(), 0);
+        assert!(!dir.0.join("pending/7.json.tmp").exists());
+    }
+
+    #[test]
+    fn leftover_file_of_committed_transaction_is_removed() {
+        let dir = TestDir::new();
+        let mut v = validator(&dir);
+        let t = tx("A", "B", 500, "A");
+        v.submit(t.clone()).unwrap();
+        let file = v.mempool.file_of(&t.id).unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        create_block(&mut v).unwrap();
+        assert!(!file.exists());
+
+        // As if we had crashed before removing it.
+        std::fs::write(&file, saved).unwrap();
+        assert_eq!(validator(&dir).mempool.size(), 0);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn transaction_that_cannot_be_saved_is_rejected() {
+        let dir = TestDir::new();
+        let mut v = validator(&dir);
+        std::fs::remove_dir_all(dir.0.join("pending")).unwrap();
+        let result = v.submit(tx("A", "B", 500, "A"));
+        assert!(matches!(result, Err(ValidationError::Storage(_))));
+        assert_eq!(v.mempool.size(), 0);
+    }
+
+    #[test]
+    fn refuses_to_start_with_damaged_pending_transaction() {
+        let dir = TestDir::new();
+        let mut v = validator(&dir);
+        let t = tx("A", "B", 500, "A");
+        v.submit(t.clone()).unwrap();
+        let file = v.mempool.file_of(&t.id).unwrap();
+        let json = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, json.replace(":500", ":5000")).unwrap();
+
+        let set = ValidatorSet::new(vec![key("V")]).unwrap();
+        let error = Validator::open(set, vec![key("A"), key("B")], &dir.0).err().unwrap();
+        assert!(error.to_string().contains("invalid seller signature"), "{error}");
     }
 }

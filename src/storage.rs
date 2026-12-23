@@ -117,7 +117,7 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, StorageE
     Ok(Some(value))
 }
 
-fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StorageError {
+pub fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StorageError {
     let path = path.to_path_buf();
     move |source| StorageError::Io { path, source }
 }
