@@ -1,11 +1,11 @@
-//! Signed messages and how they travel over TCP.
-//!
-//! One connection carries one request and one reply, each a single line of
-//! JSON. JSON is for easy debugging and may be replaced by a binary format;
-//! only `send` and `receive` depend on it.
+//! Signed messages, and how the tools and the inverter on a device talk to its
+//! node: one TCP connection for one request and one reply, each a single line of
+//! JSON. Nodes talk to each other through `overlay` and `local`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::Receiver;
+use std::thread;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -14,12 +14,38 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::{MLDSA, PostQuantumSignature, signature_text};
 
 const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
+const ACCEPT_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MessageType {
     /// A trade for the mempool. Answered with `Ack`.
     Transaction,
+    /// Many trades combined into one record. Answered with `Ack`.
+    Settlement,
+    /// Asks a validator whether a record is in the chain. Answered with
+    /// `ProofResponse`, which includes the proof once there is one.
+    ProofRequest,
+    ProofResponse,
+    /// Asks a validator for an hourly block or daily checkpoint. Answered with
+    /// `LedgerResponse`.
+    LedgerRequest,
+    LedgerResponse,
+    /// Asks a validator for its current state. Answered with `StateResponse`.
+    StateRequest,
+    StateResponse,
+
+    // From the inverter and tools of a node:
+    /// What the inverter measured. Answered with `Ack`.
+    Reading,
+    /// Asks for its energy and open trades. Answered with `EnergyResponse`.
+    EnergyRequest,
+    EnergyResponse,
+
+    /// Tells the other groups about a daily checkpoint.
+    Checkpoint,
+
+    // Between validators:
     /// A replacement leader asking to take over. Answered with `Promise`.
     NewRound,
     Promise,
@@ -28,10 +54,27 @@ pub enum MessageType {
     Vote,
     /// An approved block with the votes that prove it. Answered with `Ack`.
     BlockCommit,
+    /// The votes alone, for those who have the block from its proposal.
+    BlockApproved,
     /// A request for missing blocks. Answered with `SyncResponse`.
     SyncRequest,
     SyncResponse,
     Ack,
+}
+
+/// How a validator reaches the others of its group.
+pub trait Peers: Send + Sync {
+    /// Some others that can be asked directly.
+    fn ids(&self) -> Vec<String>;
+
+    /// Sends to all others. Replies arrive on the channel, which closes after the
+    /// timeout or when everyone replied. It is fine to ignore it.
+    fn broadcast(&self, message: Message, timeout: Duration) -> Receiver<Message>;
+
+    /// Sends to all others without wanting replies.
+    fn announce(&self, message: Message);
+
+    fn ask(&self, id: &str, message: &Message, timeout: Duration) -> Option<Message>;
 }
 
 /// The signed envelope around everything sent between nodes.
@@ -85,6 +128,55 @@ pub struct Ack {
     pub reason: Option<String>,
 }
 
+impl Ack {
+    pub fn yes() -> Self {
+        Ack {
+            accepted: true,
+            reason: None,
+        }
+    }
+
+    pub fn no(reason: String) -> Self {
+        Ack {
+            accepted: false,
+            reason: Some(reason),
+        }
+    }
+}
+
+/// Answers every connection in its own thread until `stopping`, then waits for
+/// them to finish.
+pub fn serve(
+    listener: &TcpListener,
+    timeout: Duration,
+    stopping: impl Fn() -> bool,
+    answer: impl Fn(&Message) -> Message + Sync,
+    log: impl Fn(String) + Sync,
+) {
+    let handle = |stream: &TcpStream| -> io::Result<()> {
+        stream.set_nonblocking(false)?;
+        set_timeouts(stream, timeout)?;
+        let message = receive(stream)?;
+        send(stream, &answer(&message))
+    };
+    let (handle, log) = (&handle, &log);
+    thread::scope(|scope| {
+        while !stopping() {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    scope.spawn(move || {
+                        if let Err(e) = handle(&stream) {
+                            log(format!("connection failed: {e}"));
+                        }
+                    });
+                }
+                // Nothing waiting, or a connection that failed early.
+                Err(_) => thread::sleep(ACCEPT_INTERVAL),
+            }
+        }
+    });
+}
+
 /// Sends a message and waits for the reply. The reply is not verified.
 /// The reply may take longer than connecting, as the peer may have a large block
 /// to check, while an offline peer should be noticed quickly.
@@ -95,9 +187,14 @@ pub fn request(
     reply_timeout: Duration,
 ) -> io::Result<Message> {
     let stream = TcpStream::connect_timeout(&addr, connect_timeout)?;
-    set_timeouts(&stream, reply_timeout)?;
-    send(&stream, message)?;
-    receive(&stream)
+    exchange(&stream, message, reply_timeout)
+}
+
+/// The same over a new connection.
+pub fn exchange(stream: &TcpStream, message: &Message, timeout: Duration) -> io::Result<Message> {
+    set_timeouts(stream, timeout)?;
+    send(stream, message)?;
+    receive(stream)
 }
 
 pub fn set_timeouts(stream: &TcpStream, timeout: Duration) -> io::Result<()> {

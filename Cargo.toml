@@ -1,5 +1,5 @@
 [package]
-name = "Pakshare-solar"
+name = "electro-share"
 version = "0.1.0"
 edition = "2024"
 
@@ -11,3 +11,6 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.23.1"
+ciborium = "0.2.2"
+crc32c = "0.6.9"
+serialport = { version = "4.10.1", default-features = false }

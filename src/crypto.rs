@@ -28,14 +28,39 @@ pub mod signature_text {
     use base64::prelude::{BASE64_STANDARD, Engine};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
+    // Binary formats such as CBOR hold the plain bytes instead.
+    struct Bytes;
+
+    impl serde::de::Visitor<'_> for Bytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "bytes")
+        }
+
+        fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(bytes.to_vec())
+        }
+    }
+
     pub fn serialize<S: Serializer>(signature: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        if !serializer.is_human_readable() {
+            return serializer.serialize_bytes(signature);
+        }
         serializer.serialize_str(&BASE64_STANDARD.encode(signature))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        if !deserializer.is_human_readable() {
+            return deserializer.deserialize_byte_buf(Bytes);
+        }
         let text = String::deserialize(deserializer)?;
         BASE64_STANDARD.decode(text).map_err(D::Error::custom)
     }
+
+    /// A signature on its own, for example in a list.
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+    pub struct Signature(#[serde(with = "super::signature_text")] pub Vec<u8>);
 
     /// The same for a signature that may be missing.
     pub mod optional {
@@ -46,7 +71,7 @@ pub mod signature_text {
             serializer: S,
         ) -> Result<S::Ok, S::Error> {
             match signature {
-                Some(signature) => super::serialize(signature, serializer),
+                Some(signature) => serializer.serialize_some(&Signature(signature.clone())),
                 None => serializer.serialize_none(),
             }
         }
@@ -54,9 +79,7 @@ pub mod signature_text {
         pub fn deserialize<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Option<Vec<u8>>, D::Error> {
-            let text = Option::<String>::deserialize(deserializer)?;
-            text.map(|text| BASE64_STANDARD.decode(text).map_err(D::Error::custom))
-                .transpose()
+            Ok(Option::<Signature>::deserialize(deserializer)?.map(|signature| signature.0))
         }
     }
 }
@@ -75,7 +98,7 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-/// The ML-DSA key of a gateway or validator. Can always verify, and can sign
+/// The ML-DSA key of a node. Can always verify, and can sign
 /// if it includes the private key.
 #[derive(Clone)]
 pub struct MLDSA {

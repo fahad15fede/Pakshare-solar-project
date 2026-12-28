@@ -1,5 +1,8 @@
 /target
 /blocks
+/data
+/network.json
 /stress
+proof_*.json
 /keys
 *.key

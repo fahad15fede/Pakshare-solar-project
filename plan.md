@@ -1,10 +1,12 @@
-# Pakshare Solar - Edge Blockchain Validator Plan
+# Electro-Share - Edge Blockchain Plan
 
 ## Project Overview
 
-A lightweight, post-quantum-first blockchain validator written in Rust for a decentralized solar energy trading network.
+A lightweight, post-quantum-only blockchain written in Rust for a decentralized solar energy trading network.
 
-The goal is to build an edge-based validator that can run on gateway devices connected to solar inverters.
+The goal is not a server blockchain. It is a decentralized network of thousands of lightweight solar inverter validator nodes.
+
+The current design is in [Final Design Baseline v0.1](#architecture---final-design-baseline-v01-). Phases 1 to 8 describe how it was built.
 
 The blockchain is:
 
@@ -32,13 +34,22 @@ Implemented:
 Current structure:
 ```
 src/
-├── main.rs
+├── main.rs          commands
+├── node.rs          one node: all parts together
+├── local/           RS-485 links to nearby homes
+├── energy/          allocation, trades, settlements, own archive
+├── validator/       consensus, blocks, voting, chain
+├── rollup/          hourly blocks and daily checkpoints
+├── storage/         files, pruning, crash-safe journal
+├── testing/         networks of many processes, benchmarks
+├── overlay.rs       partial mesh over the internet
+├── registry.rs      authorized nodes, groups and cables
+├── secure.rs        encrypted sessions (ML-KEM)
+├── network.rs       signed messages
+├── settlement.rs    settlement records and proofs
 ├── transaction.rs
-├── crypto.rs
-├── mempool.rs
-├── block.rs
-├── blockchain.rs
-└── storage.rs
+├── merkle.rs
+└── crypto.rs        ML-DSA
 ```
 
 ### Transaction System ✅
@@ -47,10 +58,12 @@ Transaction structure:
 ```
 Transaction
 ├── id
-├── seller_gateway_id
-├── buyer_gateway_id
+├── seller_node
+├── buyer_node
 ├── energy_wh
+├── price
 ├── timestamp
+├── rollup (settled as part of a settlement, or directly)
 ├── seller_signature
 └── buyer_signature (mandatory)
 ```
@@ -64,10 +77,10 @@ Features:
 
 ### Transaction Authorization
 
-The final design uses two-party gateway confirmation:
+The final design uses two-party node confirmation:
 
-- Seller gateway signs the energy offer.
-- Buyer gateway confirms the purchase.
+- Seller node signs the energy offer.
+- Buyer node confirms the purchase.
 - Validators verify both signatures.
 
 A transaction without buyer confirmation is only an offer, not a completed energy trade. Validators reject transactions with no buyer signature.
@@ -135,7 +148,7 @@ Create temporary transaction storage.
 
 Flow:
 ```
-Gateway ──► Validator ──► Mempool ──► Block creation
+Trade ──► Validator ──► Mempool ──► Block creation
 ```
 
 Features:
@@ -159,7 +172,9 @@ Block
 ├── height
 ├── previous_hash
 ├── timestamp
-├── transactions
+├── hourly (hash of the hourly block, if an hour ended)
+├── checkpoint (hash of the daily checkpoint, if a day ended)
+├── transactions (single trades and settlements)
 ├── merkle_root
 └── block_hash
 ```
@@ -196,7 +211,7 @@ Requirements:
 - Save blocks
 - Load blockchain and verify every block on startup
 - Recover after restart
-- Rebuild used transaction IDs from saved blocks, so old transactions stay rejected
+- Rebuild the state (balances, settled trades) on startup, so old transactions stay rejected
 - Limit block size (`MAX_TRANSACTIONS_PER_BLOCK = 100` by default)
 
 ---
@@ -244,7 +259,7 @@ Initial assumptions:
 **Goal:**\
 Make validators communicate.
 
-Transport: TCP with one JSON message per line. JSON is only for easy debugging and may be replaced by a binary format after benchmarking.
+Transport in this phase: TCP with one JSON message per line. **Since baseline v0.1**, nodes use encrypted connections with CBOR, and the edge node messages below are exchanged over RS-485.
 
 Message structure:
 ```
@@ -262,6 +277,11 @@ Message types:
 - `BLOCK_COMMIT` (approved block with the signed votes that prove it)
 - `NEW_ROUND` / `PROMISE` (a replacement leader takes over)
 - `SYNC_REQUEST` / `SYNC_RESPONSE`
+- `SETTLEMENT`, `PROOF_REQUEST` / `PROOF_RESPONSE` (from edge nodes)
+- `TRADE_OFFER` / `TRADE_ANSWER`, `SETTLEMENT_OFFER` / `SETTLEMENT_ANSWER` (between edge nodes)
+- `READING` (from the inverter to its own edge node)
+- `LEDGER_REQUEST` / `LEDGER_RESPONSE` (hourly blocks and daily checkpoints)
+- `STATE_REQUEST` / `STATE_RESPONSE`
 - `ACK`
 
 Implemented:
@@ -273,9 +293,8 @@ Implemented:
 
 Known limits:
 
-- Synced blocks are verified, but that they were approved is taken on the sender's word
 - 3 of 4 validators must be online
-- Validators listen on localhost only, because messages are signed but not yet encrypted
+- Validators listened on localhost only, until messages were encrypted (baseline v0.1)
 
 ---
 
@@ -320,10 +339,10 @@ Reliability tests:
 
 All signatures are real ML-DSA-44 (FIPS 204): trades, proposals, votes and every other message. Only `crypto.rs` knows the algorithm.
 
-- **Library:** `aws-lc-rs` (AWS-LC). Building needs a C compiler; for ARM gateways, a cross compiler.
+- **Library:** `aws-lc-rs` (AWS-LC). Building needs a C compiler; for ARM edge nodes, a cross compiler.
 - **Sizes:** signature 2420 bytes, public key 1312 bytes. The security level can be raised in `crypto.rs` (ML-DSA-65: 3309-byte signatures).
 - **Keys:** `keygen` creates `keys/<id>.key` (private, readable by its owner only) and `keys/<id>.pub`. A validator needs its own private key and everyone's public keys. Private keys must never be committed or shared.
-- **Startup:** the signatures of all saved trades are verified, not only the hashes.
+- **Startup:** all hashes and links are verified, and the signed votes for the newest block, which cover everything before it.
 - **Encoding:** signatures are base64 text in the JSON. Lists of numbers were almost three times as large and slow enough to stall consensus.
 - **Timeouts** grow with each failed round (up to 5 times), so slow validators can still agree on a large block.
 
@@ -331,170 +350,176 @@ Development results (all validators on one PC, not a benchmark): 5000 trades at 
 
 ---
 
-## Scalability Design
+## Architecture - Final Design Baseline v0.1 ✅
 
-Status: planned, not implemented yet.
+This replaces the roles described in earlier phases. There are no separate edge nodes and validators any more.
 
-A single gateway validator is not expected to sustain 10,000 TPS. However, the overall network can scale toward that level by distributing validation across multiple validators and reducing on-chain transactions through settlement rollups and checkpoint-based pruning.
+**One node = one solar inverter + full blockchain node + validator.** Target: 2 cores, at most 1 GB RAM, 16 GB storage. The network grows by adding nodes.
+```
+        Solar inverter
+              |
++-------------v--------------+
+| Electro-Share node         |
+|  RS-485 communication      |---- cable ---- nearby homes (one cable each)
+|  Energy allocation         |
+|  Blockchain node services  |---- internet -- other nodes (partial mesh)
++----------------------------+
+```
 
-### 1. Distributed validators
+### Groups
 
-| | |
+Nodes joined by cables form a small group, for example of 4. A group validates its own trades, and more than half of it must agree. Groups learn each other's signed daily checkpoints. Because every group works at the same time, capacity grows with the number of nodes instead of every node checking everything.
+
+### Local communication (RS-485)
+
+- Every cable is an independent link between two homes with its own encrypted session. A broken cable affects only that link.
+- Neighbours exchange their available energy, trade offers, confirmations and settlements.
+- Frames: CBOR, at most 1024 bytes, CRC-32C, 16-byte addresses, timeouts, retries and duplicate detection.
+- Full-duplex (4-wire) RS-485 is expected.
+
+To decide for the hardware: number of transceivers and UARTs per node, cable topology (point-to-point), termination and biasing at the ends, isolation, surge protection. **Speed matters:** a trade needs about 5 KB, so 100 trades per second over a single cable need about 5 Mbit/s. Spread over several cables it is less for each.
+
+### Global communication (internet)
+
+- Partial mesh: each node keeps connections to at most 6 nodes of its group and 2 of other groups.
+- Transactions, blocks and votes are passed on from node to node, and duplicates are dropped.
+- Only nodes in the authorized registry (`network.json`) can connect.
+- Today: encrypted TCP connections to the addresses in the registry. **Not built yet:** libp2p, QUIC, bootstrap/rendezvous servers, hole punching and relays. Those servers will not validate or vote.
+
+### Energy allocation
+
+Surplus is reserved before it is offered, so the same energy is never promised to two neighbours. A reservation stays until the neighbour answers. Expiry, priority and settlement rules come later.
+
+### From trade to checkpoint
+
+| Layer | What | When |
+|---|---|---|
+| Micro transaction | 0.1 kWh, signed by seller and buyer (about 7 KB) | Every trade |
+| Settlement | Merkle root of the trades, signed by both | After 10 trades, or 60 seconds (both configurable) |
+| Settlement block | Settlements of a group, with votes | At most one per second |
+| Hourly block | Hour ID, start and end, totals, sellers and buyers, settlement IDs, Merkle root, balance changes, validator signatures | Every hour |
+| Daily checkpoint | Date, energy, balances, 24 hourly roots, state hash, validator signatures | Every day |
+
+Energy is stored in Wh and money in paisa, as whole numbers.
+
+### Pruning
+
+Pruning compresses history. It does not lose what is needed to verify it.
+
+| | Kept |
 |---|---|
-| One validator | 100 TPS |
-| 100 validators, each handling its own 100 TPS | 10,000 TPS for the network |
+| Signatures of single settlements | Until their hour is over. After that the votes on the hour prove them (about 10 times smaller) |
+| Settlement blocks | 1 day after their hour, and always until the daily checkpoint |
+| Hourly blocks | 1 week |
+| A node's own trades, with proofs | 1 week, at most 4 GB |
+| Daily checkpoints, Merkle roots, state hashes | Forever |
 
-How it is built: the trades are divided among the validators, so that each handles only its own share. Today every validator checks and stores every trade, so this needs:
+`prove` saves a trade with its proof to a file that anyone with the validators' public keys can check. To prove a trade after more than a week, save that file in time.
 
-- Assigning each gateway to a share of the network (for example by region)
-- A small group of validators per share, so that one failure does not stop it. The 100 TPS then counts per group.
-- Settlement between shares
+### Security
 
-### 2. Gateway settlement rollups
+- **ML-DSA-44:** identity, trades, settlements, votes and messages. Only `crypto.rs` knows the algorithm.
+- **ML-KEM-768:** new session keys, on cables and on the internet.
+- **ChaCha20-Poly1305:** encryption. **SHA-256:** hashes and Merkle trees.
+- Transport security (`secure.rs`) is separate from blockchain signatures. QUIC and libp2p alone do not guarantee post-quantum security, so they must run underneath this layer and be tested separately.
+
+### Offline operation
+
+- Without internet, trading over RS-485 goes on. Settlements are saved, and are not final until consensus.
+- After reconnecting, a node authenticates its peers, downloads and verifies missing blocks or the newest checkpoint, and delivers what is waiting.
+
+### Commands
 ```
-100 gateways, each up to 100 TPS
-        |
-        v
-Settlement gateway checks and combines the trades
-        |
-        v
-Validators receive about 10 settlements
-        |
-        v
-One settlement block
-```
-
-A settlement record holds:
-
-- The energy totals per gateway
-- The number of trades and their Merkle root
-- The settlement period
-- The settlement gateway's ML-DSA signature
-
-How it is built: both gateways still sign every trade. The settlement gateway checks those signatures and keeps the signed trades, so any participant can prove a trade against the Merkle root or challenge a wrong total.
-
-### 3. Checkpoints, Merkle proofs and pruning
-```
-Blocks
-  |
-  v
-Checkpoint (signed by a majority of validators)
-  |
-  v
-Merkle root
-  |
-  v
-Old blocks pruned
-  |
-  v
-Proof kept
+cargo run --release                                    # demo of everything
+cargo run --release -- keygen 2 4                      # test network: 2 groups of 4
+cargo run --release -- keygen Node_001                 # key of one real device
+cargo run --release -- node Node_001
+cargo run --release -- reading Node_001 5000 3000      # generated and used Wh
+cargo run --release -- status Node_001                 # also: hour, energy, day
+cargo run --release -- prove <trade ID>
+cargo run --release -- verify proof_<trade ID>.json
+cargo run --release -- network 2 4 1000 --kill         # groups, size, trades each
+cargo run --release -- bench 1 4 100 20                # groups, size, TPS per node, seconds
+cargo run --release -- stress 600 --kill               # or: --outage 15
+scripts/full_disk_test.sh
 ```
 
-- Old trades can still be proven after pruning. Block headers and Merkle roots stay on the chain, and the Merkle path of each trade is saved before its block is pruned.
-- Archive nodes keep everything if regulations require it.
-- Duplicate protection keeps working after pruning.
+Running the program with an unknown command lists all commands and settings (`ELECTRO_SHARE_...`).
 
-### 4. Configurable settlement interval
+### Known limits
 
-Energy is measured continuously. The settlement interval is a setting (for example 1 minute, 5 minutes, 15 minutes or 1 hour), never a fixed value.
-
-`on-chain TPS = settlements per interval / interval in seconds`
-
-### Build order
-
-1. Settlement rollups with a configurable interval
-2. Checkpoints, Merkle proofs and pruning
-3. Distributed validators
+- `reading` stands in for the inverter. The driver for a real one is still to be written.
+- RS-485 was tested only with simulated cables and ports. No real transceivers or ARM boards yet.
+- Homes trade only with neighbours in their own group.
+- Nodes may crash or lose their connection, but are trusted not to cheat together (no Byzantine consensus). In a group of 4, 3 must be online.
+- A proof needs the settlement block, so a node that is offline for longer than blocks are kept (1 day) cannot get it any more. The settlement still counts.
+- Prices are settings of each node. There is no market, and no money is moved.
 
 ---
 
-## Phase 9 - Performance Benchmarking
+## Phase 9 - Performance Benchmarking (in progress)
 
-**Goal:**\
-Measure actual requirements, with real signatures.
+`Network TPS = number of nodes x trades per node per second`. The target is 100 nodes x 100 TPS = 10,000 TPS.
 
-Benchmark targets:
+Results with real signatures, all nodes on one development PC (12 threads, one disk):
 
-- One gateway validator: 100 TPS, with 1,000 TPS as the stretch goal
-- Whole network: 10,000 TPS (see Scalability Design)
+| | Result |
+|---|---|
+| 1 group of 4, 100 TPS per node wanted | **105 per node**, 12% of one core, 36 MB RAM |
+| 1 group of 4, 200 TPS per node wanted | 147 per node, 22% of one core (earlier build) |
+| 100 nodes in 25 groups | 1,200 to 1,700 TPS together, 17 to 19 MB RAM per node. The PC is the limit |
+| Internet traffic at 100 TPS per node | about 0.5 MB/s (4 Mbit/s) sent per node |
+| Storage at nonstop 100 TPS | estimated 10 GB per node, after pruning |
 
-Results state both the on-chain settlements and the trades they represent.
+- ✅ 100 TPS per node is reached on the PC.
+- ✅ 100 validators run together.
+- ❌ **10,000 TPS has not been measured.** It follows from 25 groups x 400 TPS, if every node has its own device. Proving it needs more machines.
 
-Metrics to measure:
+Reliability on this version: 112 tests pass. 4,000 trades with about 70 random kills lost no energy and no proof (3 runs). The outage and full-disk tests pass.
 
-- Transactions per second (TPS)
-- Block creation time
-- Signature generation time
-- Signature verification time
-- Consensus latency
-- Catch-up time
-- CPU usage
-- RAM usage
-- Disk usage
-- Network bandwidth
+Still to measure: hourly and daily rollup time, consensus latency, signature time, and all of the above on the real device.
 
 ---
 
 ## Phase 10 - Edge Optimization
 
-Optimize for gateway hardware.
+Target: 2 cores, 1 GB RAM, 16 GB storage, Linux on ARM.
 
-Target specifications:
+Done:
 
-- **CPU:** ARM Cortex-A53/A55
-- **RAM:** 1–2 GB
-- **Storage:** 16–32 GB eMMC
-- **OS:** Linux
+- Streaming instead of loading history into memory
+- Batched votes, settlements and disk writes; sequential files
+- Small active database, everything else pruned
+- Fewer wake-ups while idle (2% of a PC core per node)
 
-Optimizations:
+Next:
 
-- Reduce memory usage
-- Optimize storage
-- Batch transactions
-- Reduce network overhead
-
-### ML-KEM
-
-Encrypted communication between validators. Needed before they talk over a real network; until then they listen on localhost only.
+1. Measure on a real ARM board
+2. Test real RS-485 transceivers and choose the speed
+3. Read a real inverter
+4. Internet: discovery, NAT traversal and relays, then QUIC
+5. Reservation expiry, priority and settlement rules
 
 ---
 
 ## Future Research Features
 
-Possible additions:
-
+- Trades between groups
 - Dynamic validator selection
-- Offline transaction queue
 - Validator reputation
-- Fault tolerance
-- Byzantine consensus improvements
+- Byzantine consensus
 
 ---
 
 ## Current Status
 
-### Completed
-
-- ✅ Rust setup
-- ✅ Transaction model
-- ✅ Post-quantum crypto abstraction
-- ✅ Transaction signing flow
-- ✅ Transaction validation + Mempool
-- ✅ Block system
-- ✅ Blockchain storage
-- ✅ Rotating leader consensus
-- ✅ Validator networking
-- ✅ Pending trades saved to disk
-- ✅ Multiple validator testing
-- ✅ Real ML-DSA signatures
-
-### Next
-
-- ➡️ **Phase 9:** Performance benchmarking
+- ✅ **Phases 1-8**
+- ✅ **Final design baseline v0.1**, except the internet services and reservation rules listed above
+- ➡️ **Phase 9:** benchmarks on real devices and several machines
+- **Phase 10:** edge optimization
 
 ---
 
 ## AI / Developer Instructions
 
-> Do not rewrite completed phases. Continue from the current state and follow `PLAN.md` phase by phase to keep the architecture consistent.
-
+> Do not rewrite completed phases. Continue from the current state and follow `plan.md` phase by phase to keep the architecture consistent. Do not use the word "gateway": every device is a node.

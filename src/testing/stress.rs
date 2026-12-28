@@ -1,5 +1,5 @@
-//! Runs four validator processes, sends many trades, optionally kills
-//! validators at random, and checks that nothing was lost.
+//! Runs one group of four nodes, sends many direct trades, optionally kills
+//! nodes at random, and checks that nothing was lost.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -14,10 +14,9 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::block::Block;
-use crate::consensus::ValidatorSet;
+use crate::validator::consensus::{Commit, ValidatorSet};
 use crate::crypto::MLDSA;
-use crate::node::{Peer, submit_transaction};
+use crate::validator::server::{Peer, submit_transaction};
 use crate::storage::read_json;
 use crate::transaction::Transaction;
 use crate::validator::ValidationError;
@@ -36,7 +35,7 @@ pub enum Mode {
     Speed,
     /// Kill validators at random.
     Kill,
-    /// Keep Validator_B offline for this long.
+    /// Keep the second validator offline for this long.
     Outage(Duration),
 }
 
@@ -58,24 +57,28 @@ pub struct Setup {
     pub validators: ValidatorSet,
     pub peers: Vec<Peer>,
     /// Signs the messages that carry trades.
-    pub gateway: MLDSA,
+    pub sender: MLDSA,
     pub new_trade: Box<dyn Fn(u64) -> Transaction + Sync>,
 }
 
-struct Process {
-    id: String,
+/// A node in its own process, killed when dropped.
+pub struct Process {
+    pub id: String,
+    args: Vec<String>,
+    env: Vec<(&'static str, &'static str)>,
     dir: PathBuf,
     child: Child,
-    peak_ram_kb: u64,
+    pub peak_ram_kb: u64,
 }
 
-fn spawn(id: &str, dir: &Path) -> Result<Child, Box<dyn Error>> {
+fn spawn(id: &str, args: &[String], env: &[(&str, &str)], dir: &Path) -> Result<Child, Box<dyn Error>> {
     let log = fs::File::options()
         .create(true)
         .append(true)
         .open(dir.join(format!("{id}.log")))?;
     let child = Command::new(std::env::current_exe()?)
-        .args(["node", id])
+        .args(args)
+        .envs(env.iter().copied())
         .current_dir(dir)
         .stdin(Stdio::null())
         .stderr(log.try_clone()?)
@@ -85,10 +88,19 @@ fn spawn(id: &str, dir: &Path) -> Result<Child, Box<dyn Error>> {
 }
 
 impl Process {
-    fn start(id: &str, dir: &Path) -> Result<Self, Box<dyn Error>> {
-        let child = spawn(id, dir)?;
+    /// Runs this program with the given arguments and logs to `<id>.log`.
+    pub fn start(
+        id: &str,
+        args: &[&str],
+        env: &[(&'static str, &'static str)],
+        dir: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let child = spawn(id, &args, env, dir)?;
         Ok(Process {
             id: id.to_string(),
+            args,
+            env: env.to_vec(),
             dir: dir.to_path_buf(),
             child,
             peak_ram_kb: 0,
@@ -96,7 +108,7 @@ impl Process {
     }
 
     // Peak memory of the running process. Linux only; 0 elsewhere.
-    fn record_ram(&mut self) {
+    pub fn record_ram(&mut self) {
         let status = fs::read_to_string(format!("/proc/{}/status", self.child.id()));
         let peak = status.ok().and_then(|text| {
             let line = text.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
@@ -105,15 +117,29 @@ impl Process {
         self.peak_ram_kb = self.peak_ram_kb.max(peak.unwrap_or(0));
     }
 
-    fn kill(&mut self) {
+    /// Processor time used since the last start. Linux only; 0 elsewhere.
+    pub fn cpu_time(&self) -> Duration {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.child.id()));
+        let ticks = stat.ok().and_then(|text| {
+            let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
+            Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+        });
+        Duration::from_millis(ticks.unwrap_or(0) * 10)
+    }
+
+    pub fn is_running(&mut self) -> Result<bool, Box<dyn Error>> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+
+    pub fn kill(&mut self) {
         self.record_ram();
         // On Unix this is SIGKILL, so the validator cannot clean up.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 
-    fn restart(&mut self) -> Result<(), Box<dyn Error>> {
-        self.child = spawn(&self.id, &self.dir)?;
+    pub fn restart(&mut self) -> Result<(), Box<dyn Error>> {
+        self.child = spawn(&self.id, &self.args, &self.env, &self.dir)?;
         Ok(())
     }
 }
@@ -134,9 +160,10 @@ struct ChainReader {
 
 impl ChainReader {
     fn update(&mut self) -> Result<(), Box<dyn Error>> {
-        while let Some(block) = read_json::<Block>(&block_file(&self.dir, self.hashes.len()))? {
-            self.hashes.push(block.block_hash);
-            self.transaction_ids.extend(block.transactions.into_iter().map(|tx| tx.id));
+        while let Some(commit) = read_json::<Commit>(&block_file(&self.dir, self.hashes.len()))? {
+            self.hashes.push(commit.block.block_hash);
+            let ids = commit.block.transactions.iter().map(|tx| tx.id().to_string());
+            self.transaction_ids.extend(ids);
         }
         Ok(())
     }
@@ -153,9 +180,9 @@ pub fn run(setup: &Setup, trades: usize, mode: Mode) -> Result<(), Box<dyn Error
     let mut processes = Vec::new();
     let mut chains = Vec::new();
     for peer in &setup.peers {
-        processes.push(Process::start(&peer.id, dir)?);
+        processes.push(Process::start(&peer.id, &["node", &peer.id], &[], dir)?);
         chains.push(ChainReader {
-            dir: dir.join("blocks").join(&peer.id),
+            dir: dir.join("data").join(&peer.id).join("chain"),
             ..ChainReader::default()
         });
     }
@@ -324,7 +351,7 @@ fn send_until_accepted(
         }
         let peer = &setup.peers[(first + attempt) % setup.peers.len()];
         let reply =
-            submit_transaction(peer, &setup.validators, tx, &setup.gateway, REQUEST_TIMEOUT);
+            submit_transaction(peer, &setup.validators, tx, &setup.sender, REQUEST_TIMEOUT);
         match reply {
             Ok(ack) if ack.accepted => return true,
             // An earlier attempt got through, but its answer was lost.
@@ -434,7 +461,7 @@ fn wait_for_all(
     }
 }
 
-fn dir_size(dir: &Path) -> Result<u64, Box<dyn Error>> {
+pub fn dir_size(dir: &Path) -> Result<u64, Box<dyn Error>> {
     let mut total = 0;
     for entry in fs::read_dir(dir)? {
         let meta = entry?.metadata()?;
@@ -445,10 +472,10 @@ fn dir_size(dir: &Path) -> Result<u64, Box<dyn Error>> {
     Ok(total)
 }
 
-fn random(limit: usize) -> usize {
+pub fn random(limit: usize) -> usize {
     (Uuid::new_v4().as_u128() % limit as u128) as usize
 }
 
-fn random_ms(from: usize, to: usize) -> Duration {
+pub fn random_ms(from: usize, to: usize) -> Duration {
     Duration::from_millis((from + random(to - from)) as u64)
 }

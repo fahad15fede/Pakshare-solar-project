@@ -17,9 +17,11 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::block::Block;
+use crate::validator::block::Block;
+use crate::validator::blockchain::Snapshot;
 use crate::crypto::MLDSA;
 use crate::network::{Message, MessageType};
+use crate::settlement::Participants;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidatorSetError {
@@ -61,6 +63,11 @@ impl ValidatorSet {
         self.keys.iter().find(|k| k.public_key_id == id)
     }
 
+    /// Every validator is a node that trades as well.
+    pub fn participants(&self) -> Participants {
+        self.keys.clone().into()
+    }
+
     /// The only validator allowed to propose in this round.
     pub fn leader(&self, height: u64, round: u64) -> &str {
         let count = self.keys.len() as u64;
@@ -74,23 +81,27 @@ impl ValidatorSet {
     }
 
     /// Whether this is a validator's signed yes for exactly this block and round.
-    pub fn is_approval(&self, message: &Message, block: &Block, round: u64) -> bool {
+    pub fn is_approval(&self, message: &Message, height: u64, hash: &str, round: u64) -> bool {
         let signed = self.key(&message.sender).is_some_and(|key| message.verify(key));
         signed
             && message.read::<Vote>(MessageType::Vote).is_some_and(|vote| {
                 vote.approve
-                    && vote.height == block.height
+                    && vote.height == height
                     && vote.round == round
-                    && vote.block_hash == block.block_hash
+                    && vote.block_hash == hash
             })
     }
 
     /// Whether the votes prove that enough different validators approved.
     pub fn is_approved(&self, commit: &Commit) -> bool {
-        let voters: HashSet<&String> = commit
-            .votes
+        let block = &commit.block;
+        self.has_quorum(&commit.votes, block.height, &block.block_hash, commit.round)
+    }
+
+    pub fn has_quorum(&self, votes: &[Message], height: u64, hash: &str, round: u64) -> bool {
+        let voters: HashSet<&String> = votes
             .iter()
-            .filter(|vote| self.is_approval(vote, &commit.block, commit.round))
+            .filter(|vote| self.is_approval(vote, height, hash, round))
             .map(|vote| &vote.sender)
             .collect();
         voters.len() >= self.quorum()
@@ -131,11 +142,21 @@ pub struct Promise {
     pub accepted: Option<Proposal>,
 }
 
-/// An approved block with the signed votes that prove it.
+/// An approved block with the signed votes that prove it. This is also how
+/// blocks are saved.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Commit {
     pub round: u64,
     pub block: Block,
+    pub votes: Vec<Message>,
+}
+
+/// A commit without its block, which everyone who voted has already.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Approved {
+    pub height: u64,
+    pub round: u64,
+    pub block_hash: String,
     pub votes: Vec<Message>,
 }
 
@@ -146,7 +167,9 @@ pub struct SyncRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncResponse {
-    pub blocks: Vec<Block>,
+    pub blocks: Vec<Commit>,
+    /// Sent if the requested blocks are pruned.
+    pub snapshot: Option<Snapshot>,
 }
 
 /// What a validator has promised and approved at one height. Saved to disk
@@ -156,6 +179,26 @@ pub struct Ballot {
     pub height: u64,
     pub promised_round: u64,
     pub accepted: Option<Proposal>,
+}
+
+#[cfg(test)]
+impl Commit {
+    /// A block approved by these validators, with keys made by `MLDSA::new`.
+    pub fn approved_by(block: Block, round: u64, ids: &[&str]) -> Self {
+        let vote = Vote {
+            height: block.height,
+            round,
+            block_hash: block.block_hash.clone(),
+            approve: true,
+            reason: None,
+        };
+        let sign = |id: &&str| Message::new(MessageType::Vote, &vote, &MLDSA::new(id.to_string()));
+        Commit {
+            round,
+            votes: ids.iter().map(sign).collect(),
+            block,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -195,7 +238,7 @@ mod tests {
     fn approval_needs_a_majority_of_signed_votes() {
         let set = set(&["A", "B", "C", "D"]);
         let tx = Transaction::new("G".to_string(), "H".to_string(), 1, &key("G"));
-        let block = Block::new(0, "prev".to_string(), vec![tx]);
+        let block = Block::new(0, "prev".to_string(), String::new(), Default::default(), vec![tx]);
         let vote = |id: &str, round, approve, hash: &str| {
             let vote = Vote {
                 height: 0,

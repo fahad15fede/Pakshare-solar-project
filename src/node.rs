@@ -1,145 +1,243 @@
-//! A running validator: answers messages from others and takes its turn as
-//! leader. The state lock is never held while waiting for the network.
+//! A node: the controller of one solar inverter and at the same time a full
+//! validator. All nodes are the same and there are no others.
+//!
+//! ```text
+//! inverter -> energy -> local links to neighbours (`local`)
+//!               |
+//!               v
+//!           validator -> the other nodes over the internet (`overlay`)
+//! ```
 
-use std::fmt::Display;
-use std::io::{self, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::block::Block;
-use crate::consensus::{
-    Commit, NewRound, Promise, Proposal, SyncRequest, SyncResponse, ValidatorSet, Vote,
-};
 use crate::crypto::MLDSA;
+use crate::energy::{Energy, EnergyConfig, EnergyStatus};
+use crate::local::wire;
 use crate::network::{self, Ack, Message, MessageType};
-use crate::storage::StorageError;
-use crate::transaction::Transaction;
-use crate::validator::Validator;
+use crate::overlay::Overlay;
+use crate::registry::Registry;
+use crate::settlement::SignedCheckpoint;
+use crate::storage::{read_json, write_json};
+use crate::validator::now_ms;
+use crate::validator::server::{ServerConfig, ValidatorHandle, ValidatorServer, read};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const MAX_SYNC_BLOCKS: usize = 5;
-/// Later blocks are left out of a sync response once it holds this many trades.
-const MAX_SYNC_TRANSACTIONS: usize = 100;
-
-#[derive(Debug, Clone)]
-pub struct Peer {
-    pub id: String,
-    pub addr: SocketAddr,
-}
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a node repeats its newest daily checkpoint for groups that missed
+/// it.
+const REPEAT_CHECKPOINT_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
-    /// How long to wait for a block before moving to the next leader. This and
-    /// `request_timeout` are for round 0 and grow in later rounds.
-    pub round_timeout: Duration,
-    /// How long to wait for one peer. Should be well below `round_timeout`.
-    pub request_timeout: Duration,
-    /// Timeouts grow with each failed round, up to this many times. With fixed
-    /// ones, a block too large to be checked in time would fail in every round
-    /// forever. A higher limit means slower recovery after long outages.
-    pub max_timeout_factor: u32,
-    /// Print what the node is doing.
-    pub log: bool,
+    pub validator: ServerConfig,
+    pub energy: EnergyConfig,
+    /// Speed of the serial ports.
+    pub baud: u32,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
         NodeConfig {
-            round_timeout: Duration::from_secs(3),
-            request_timeout: Duration::from_secs(1),
-            max_timeout_factor: 5,
-            log: true,
+            validator: ServerConfig::default(),
+            energy: EnergyConfig::default(),
+            baud: 1_000_000,
         }
     }
 }
 
-struct State {
-    validator: Validator,
-    height: u64,
-    round: u64,
-    // When waiting for this round's block began. None while there is no work.
-    waiting_since: Option<Instant>,
-    // Whether we already took our turn as leader in this round.
-    led: bool,
+/// The daily checkpoint of another group, with its number.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCheckpoint {
+    pub group: u32,
+    pub checkpoint: SignedCheckpoint,
 }
 
-impl State {
-    fn enter_round(&mut self, round: u64) {
-        self.round = round;
-        self.waiting_since = None;
-        self.led = false;
+/// For monitoring.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStatus {
+    pub energy: EnergyStatus,
+    pub connected: Vec<String>,
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+    /// The newest known daily checkpoint of every other group.
+    pub groups: BTreeMap<u32, GroupSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupSummary {
+    pub date: String,
+    pub energy_wh: u64,
+    pub hash: String,
+}
+
+/// What this node knows of the other groups. One small file for each: a
+/// checkpoint contains the hash of the one before, so the newest is enough.
+struct OtherGroups {
+    dir: PathBuf,
+    own: u32,
+    registry: Arc<Registry>,
+    /// Blocks covered, to tell which is newer.
+    known: Mutex<BTreeMap<u32, (u64, GroupSummary)>>,
+}
+
+impl OtherGroups {
+    fn open(dir: &Path, own: u32, registry: Arc<Registry>) -> Result<Self, Box<dyn Error>> {
+        std::fs::create_dir_all(dir)?;
+        let groups = OtherGroups {
+            dir: dir.to_path_buf(),
+            own,
+            registry,
+            known: Mutex::default(),
+        };
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == "json")
+                && let Some(news) = read_json::<GroupCheckpoint>(&path)?
+            {
+                groups.remember(&news);
+            }
+        }
+        Ok(groups)
+    }
+
+    fn remember(&self, news: &GroupCheckpoint) {
+        let header = &news.checkpoint.header;
+        let summary = GroupSummary {
+            date: header.date.clone(),
+            energy_wh: header.total_energy_wh,
+            hash: header.hash(),
+        };
+        self.known().insert(news.group, (header.height, summary));
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, (u64, GroupSummary)>> {
+        self.known.lock().expect("a checkpoint thread crashed")
+    }
+
+    // Only the validators of a group can sign its checkpoint, so it does not
+    // matter who sends it.
+    fn on_news(&self, news: &GroupCheckpoint) -> Result<(), String> {
+        let height = news.checkpoint.header.height;
+        let is_known = self.known().get(&news.group).is_some_and(|(known, _)| *known >= height);
+        if news.group == self.own || is_known {
+            return Ok(());
+        }
+        let validators = self.registry.validators(news.group).map_err(|e| e.to_string())?;
+        if !news.checkpoint.verify(&validators) {
+            return Err("not enough valid votes".to_string());
+        }
+        let path = self.dir.join(format!("group_{}.json", news.group));
+        write_json(&path, news).map_err(|e| e.to_string())?;
+        self.remember(news);
+        Ok(())
     }
 }
 
-struct Shared {
-    key: MLDSA,
-    validators: ValidatorSet,
-    peers: Vec<Peer>,
-    config: NodeConfig,
-    state: Mutex<State>,
-    stop: AtomicBool,
-}
-
-/// A validator running in background threads. Dropping it stops it.
+/// A running node. Dropping it stops it.
 pub struct Node {
-    shared: Arc<Shared>,
+    // Stopped in this order, before the fields are dropped.
+    energy: Option<Arc<Energy>>,
+    overlay: Arc<Overlay>,
+    validator: Option<ValidatorServer>,
     threads: Vec<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Node {
-    /// `gateways` are the known participants and `peers` the other validators.
+    /// `key` is the private key of this node, and `dir` holds its data.
     pub fn start(
         key: MLDSA,
-        validators: ValidatorSet,
-        gateways: Vec<MLDSA>,
-        listener: TcpListener,
-        peers: Vec<Peer>,
+        registry: Arc<Registry>,
         dir: &Path,
         config: NodeConfig,
-    ) -> Result<Self, StorageError> {
-        let validator = Validator::open(validators.clone(), gateways, dir)?;
-        let pending = validator.mempool.size();
-        listener.set_nonblocking(true).map_err(|source| StorageError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
+    ) -> Result<Self, Box<dyn Error>> {
+        let id = key.public_key_id.clone();
+        let info = registry.node(&id)?.clone();
+        // Binding first also stops a second process from using the same data.
+        let bind = |address| {
+            TcpListener::bind(address).map_err(|e| format!("{id} cannot use {address}: {e}"))
+        };
+        let (control, internet) = (bind(info.control)?, bind(info.address)?);
+        control.set_nonblocking(true)?;
+        let mut cables = Vec::new();
+        for (peer, port) in registry.cables(&id) {
+            cables.push((peer, wire::parse(&port, config.baud)?));
+        }
 
-        let shared = Arc::new(Shared {
-            key,
+        let log = config.validator.log;
+        let overlay = Arc::new(Overlay::start(key.clone(), registry.clone(), internet, log)?);
+        let validators = registry.validators(info.group)?;
+        let participants = validators.participants();
+        let validator = ValidatorServer::start(
+            key.clone(),
             validators,
-            peers,
-            config,
-            state: Mutex::new(State {
-                height: validator.chain.block_count(),
-                validator,
-                round: 0,
-                waiting_since: None,
-                led: false,
-            }),
-            stop: AtomicBool::new(false),
-        });
-        shared.log(format!(
-            "started with {} block(s), {pending} pending trade(s)",
-            shared.block_count()
-        ));
+            participants.clone(),
+            None,
+            overlay.clone(),
+            &dir.join("chain"),
+            config.validator,
+        )?;
+        let handle = validator.handle();
+        let groups = OtherGroups::open(&dir.join("groups"), info.group, registry)?;
+        let groups = Arc::new(groups);
+        let (hearing, others) = (handle.clone(), groups.clone());
+        overlay.set_handler(Arc::new(move |message, wants_reply| {
+            if wants_reply {
+                return Some(hearing.answer(message));
+            }
+            if message.message_type == MessageType::Checkpoint {
+                if let Ok(news) = read(message) {
+                    let _ = others.on_news(&news);
+                }
+            } else {
+                hearing.hear(message);
+            }
+            None
+        }));
 
-        let (server, runner) = (shared.clone(), shared.clone());
+        let energy_dir = dir.join("energy");
+        let energy = Energy::start(
+            key.clone(),
+            participants,
+            handle.clone(),
+            cables,
+            &energy_dir,
+            config.energy,
+        )?;
+        let energy = Arc::new(energy);
+        let stop = Arc::new(AtomicBool::new(false));
+        let tools = Tools {
+            key: key.clone(),
+            energy: energy.clone(),
+            overlay: overlay.clone(),
+            validator: handle.clone(),
+            groups,
+        };
+        let (stopping, telling) = (stop.clone(), stop.clone());
+        let news = overlay.clone();
         let threads = vec![
-            thread::spawn(move || server.serve(&listener)),
-            thread::spawn(move || runner.run()),
+            thread::spawn(move || {
+                let stopping = || stopping.load(Ordering::Relaxed);
+                network::serve(&control, CONTROL_TIMEOUT, stopping, |m| tools.answer(m), |_| {});
+            }),
+            thread::spawn(move || tell_checkpoints(&key, info.group, &handle, &news, &telling)),
         ];
-        Ok(Node { shared, threads })
-    }
-
-    pub fn block_count(&self) -> u64 {
-        self.shared.block_count()
+        Ok(Node {
+            energy: Some(energy),
+            overlay,
+            validator: Some(validator),
+            threads,
+            stop,
+        })
     }
 
     /// Runs until the process is stopped.
@@ -152,976 +250,88 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        self.energy = None;
+        self.overlay.stop();
+        self.validator = None;
     }
 }
 
-/// Sends a trade to one validator, which passes it on to the others.
-pub fn submit_transaction(
-    validator: &Peer,
-    validators: &ValidatorSet,
-    tx: &Transaction,
-    gateway: &MLDSA,
-    timeout: Duration,
-) -> io::Result<Ack> {
-    let message = Message::new(MessageType::Transaction, tx, gateway);
-    let reply = network::request(validator.addr, &message, timeout, timeout)?;
-    check_reply(reply, &validator.id, validators)
-        .and_then(|reply| reply.read(MessageType::Ack))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid reply"))
+/// Answers the inverter and the tools on this device, which use the key of the
+/// node.
+struct Tools {
+    key: MLDSA,
+    energy: Arc<Energy>,
+    overlay: Arc<Overlay>,
+    validator: ValidatorHandle,
+    groups: Arc<OtherGroups>,
 }
 
-// Returns the reply only if the expected validator signed it.
-fn check_reply(reply: Message, id: &str, validators: &ValidatorSet) -> Option<Message> {
-    validators
-        .key(id)
-        .is_some_and(|key| reply.verify(key))
-        .then_some(reply)
-}
-
-impl Shared {
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("a node thread crashed")
-    }
-
-    fn block_count(&self) -> u64 {
-        self.state().validator.chain.block_count()
-    }
-
-    fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
-    fn log(&self, text: impl Display) {
-        if self.config.log {
-            // `println!` would crash the validator if the log is on a full disk.
-            let _ = writeln!(io::stdout(), "[{}] {text}", self.key.public_key_id);
-        }
-    }
-
-    fn message<T: Serialize>(&self, message_type: MessageType, payload: &T) -> Message {
-        Message::new(message_type, payload, &self.key)
-    }
-
-    // ---- Answering messages ----
-
-    fn serve(&self, listener: &TcpListener) {
-        // The scope waits for all handlers, so none outlives the node.
-        thread::scope(|scope| {
-            while !self.stopping() {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        scope.spawn(move || self.serve_connection(&stream));
-                    }
-                    // Nothing waiting, or a connection that failed early.
-                    Err(_) => thread::sleep(POLL_INTERVAL),
-                }
-            }
-        });
-    }
-
-    fn serve_connection(&self, stream: &TcpStream) {
-        let exchange = || -> io::Result<()> {
-            stream.set_nonblocking(false)?;
-            network::set_timeouts(stream, self.longest_request_timeout())?;
-            let message = network::receive(stream)?;
-            network::send(stream, &self.answer(&message))
-        };
-        if let Err(e) = exchange() {
-            self.log(format!("connection failed: {e}"));
-        }
-    }
-
+impl Tools {
     fn answer(&self, message: &Message) -> Message {
-        self.try_answer(message).unwrap_or_else(|reason| {
-            self.log(format!(
-                "rejected {:?} from {}: {reason}",
-                message.message_type, message.sender
-            ));
-            let ack = Ack {
-                accepted: false,
-                reason: Some(reason),
-            };
-            self.message(MessageType::Ack, &ack)
+        let result = match message.message_type {
+            MessageType::Reading | MessageType::EnergyRequest if !message.verify(&self.key) => {
+                Err("only for the owner of this node".to_string())
+            }
+            MessageType::Reading => read(message)
+                .and_then(|reading| self.energy.add_reading(reading))
+                .map(|()| Message::new(MessageType::Ack, &Ack::yes(), &self.key)),
+            MessageType::EnergyRequest => self
+                .status()
+                .map(|status| Message::new(MessageType::EnergyResponse, &status, &self.key)),
+            _ => Ok(self.validator.answer(message)),
+        };
+        result.unwrap_or_else(|reason| Message::new(MessageType::Ack, &Ack::no(reason), &self.key))
+    }
+
+    fn status(&self) -> Result<NodeStatus, String> {
+        let (sent_bytes, received_bytes) = self.overlay.traffic();
+        let known = self.groups.known();
+        Ok(NodeStatus {
+            energy: self.energy.status()?,
+            connected: self.overlay.connected(),
+            sent_bytes,
+            received_bytes,
+            groups: known.iter().map(|(group, (_, summary))| (*group, summary.clone())).collect(),
         })
     }
-
-    fn try_answer(&self, message: &Message) -> Result<Message, String> {
-        if message.message_type == MessageType::Transaction {
-            return self.on_transaction(message);
-        }
-
-        // Everything else may only come from a validator.
-        let key = self.validators.key(&message.sender);
-        if !message.verify(key.ok_or("not a validator")?) {
-            return Err("invalid message signature".to_string());
-        }
-        match message.message_type {
-            MessageType::NewRound => self.on_new_round(&message.sender, &read(message)?),
-            MessageType::BlockProposal => self.on_proposal(&message.sender, &read(message)?),
-            MessageType::BlockCommit => self.on_commit(&message.sender, read(message)?),
-            MessageType::SyncRequest => Ok(self.on_sync_request(&read(message)?)),
-            _ => Err("unexpected message type".to_string()),
-        }
-    }
-
-    fn on_transaction(&self, message: &Message) -> Result<Message, String> {
-        let from_validator = self.validators.key(&message.sender);
-        let save = {
-            let mut state = self.state();
-            let key = from_validator.or_else(|| state.validator.gateway_key(&message.sender));
-            if !message.verify(key.ok_or("unknown sender")?) {
-                return Err("invalid message signature".to_string());
-            }
-            let submitted = state.validator.begin_submit(read(message)?);
-            submitted.map_err(|e| e.to_string())?
-        };
-        // The slow disk write happens without the lock, so voting goes on.
-        let written = save.write();
-        let tx = save.tx.clone();
-        let finished = self.state().validator.finish_submit(save, written);
-        finished.map_err(|e| e.to_string())?;
-
-        // Only the first validator passes it on, so messages do not circulate.
-        if from_validator.is_none() {
-            self.broadcast(self.message(MessageType::Transaction, &tx), 0);
-        }
-        Ok(self.accepted())
-    }
-
-    fn on_new_round(&self, sender: &str, request: &NewRound) -> Result<Message, String> {
-        self.catch_up(sender, request.height);
-        let result = self.state().validator.promise(sender, request);
-        if let Err(reason) = &result {
-            self.log(format!("refused round {} of {sender}: {reason}", request.round));
-        }
-        let promise = Promise {
-            height: request.height,
-            round: request.round,
-            granted: result.is_ok(),
-            accepted: result.ok().flatten(),
-        };
-        Ok(self.message(MessageType::Promise, &promise))
-    }
-
-    fn on_proposal(&self, sender: &str, proposal: &Proposal) -> Result<Message, String> {
-        self.catch_up(sender, proposal.block.height);
-        let vote = self.state().validator.vote(sender, proposal);
-        if let Some(reason) = &vote.reason {
-            self.log(format!("voted no on block {} of {sender}: {reason}", vote.height));
-        }
-        Ok(self.message(MessageType::Vote, &vote))
-    }
-
-    fn on_commit(&self, sender: &str, commit: Commit) -> Result<Message, String> {
-        if !self.validators.is_approved(&commit) {
-            return Err("not enough valid votes".to_string());
-        }
-        self.catch_up(sender, commit.block.height);
-        self.add_block(commit.block)?;
-        Ok(self.accepted())
-    }
-
-    fn on_sync_request(&self, request: &SyncRequest) -> Message {
-        let blocks = {
-            let state = self.state();
-            let chain = &state.validator.chain;
-            let mut transactions = 0;
-            chain
-                .blocks_from(request.from_height, MAX_SYNC_BLOCKS)
-                .iter()
-                // Always at least one block, however large.
-                .take_while(|block| {
-                    let first = transactions == 0;
-                    transactions += block.transactions.len();
-                    first || transactions <= MAX_SYNC_TRANSACTIONS
-                })
-                .cloned()
-                .collect()
-        };
-        self.message(MessageType::SyncResponse, &SyncResponse { blocks })
-    }
-
-    fn accepted(&self) -> Message {
-        let ack = Ack {
-            accepted: true,
-            reason: None,
-        };
-        self.message(MessageType::Ack, &ack)
-    }
-
-    // Adds a decided block, unless it is already there.
-    fn add_block(&self, block: Block) -> Result<(), String> {
-        let mut state = self.state();
-        if block.height < state.validator.chain.block_count() {
-            return Ok(());
-        }
-        let height = block.height;
-        state.validator.commit(block).map_err(|e| e.to_string())?;
-        drop(state);
-        self.log(format!("added block {height}"));
-        Ok(())
-    }
-
-    // ---- Talking to other validators ----
-
-    fn timeout_in(&self, base: Duration, round: u64) -> Duration {
-        let factor = u32::try_from(round.saturating_add(1)).unwrap_or(u32::MAX);
-        base * factor.min(self.config.max_timeout_factor)
-    }
-
-    fn longest_request_timeout(&self) -> Duration {
-        self.timeout_in(self.config.request_timeout, u64::MAX)
-    }
-
-    // Sends a request and returns the reply if that peer really signed it.
-    fn ask(&self, peer: &Peer, message: &Message) -> Option<Message> {
-        let reply = network::request(
-            peer.addr,
-            message,
-            self.config.request_timeout,
-            self.longest_request_timeout(),
-        )
-        .ok()?;
-        check_reply(reply, &peer.id, &self.validators)
-    }
-
-    // Sends to all peers at once. Replies arrive on the channel, which closes
-    // when every peer has answered or failed. It is fine to ignore it. Later
-    // rounds wait longer.
-    fn broadcast(&self, message: Message, round: u64) -> Receiver<Message> {
-        let (sender, receiver) = mpsc::channel();
-        let message = Arc::new(message);
-        for peer in self.peers.clone() {
-            let (sender, message) = (sender.clone(), message.clone());
-            let validators = self.validators.clone();
-            let connect_timeout = self.config.request_timeout;
-            let reply_timeout = self.timeout_in(connect_timeout, round);
-            thread::spawn(move || {
-                let reply = network::request(peer.addr, &message, connect_timeout, reply_timeout).ok();
-                if let Some(reply) = reply.and_then(|r| check_reply(r, &peer.id, &validators)) {
-                    let _ = sender.send(reply);
-                }
-            });
-        }
-        receiver
-    }
-
-    // Fetches missing blocks from a sender that is ahead of us.
-    fn catch_up(&self, sender: &str, height: u64) {
-        if height > self.block_count()
-            && let Some(peer) = self.peers.iter().find(|p| p.id == sender)
-        {
-            self.sync_from(peer);
-        }
-    }
-
-    fn sync_from_all(&self) {
-        for peer in &self.peers {
-            self.sync_from(peer);
-        }
-    }
-
-    // Every block is fully verified, but that it was approved is taken on the
-    // word of the peer, because saved blocks do not include their votes.
-    fn sync_from(&self, peer: &Peer) {
-        while !self.stopping() {
-            let from_height = self.block_count();
-            let request = self.message(MessageType::SyncRequest, &SyncRequest { from_height });
-            let response = self
-                .ask(peer, &request)
-                .and_then(|reply| reply.read::<SyncResponse>(MessageType::SyncResponse));
-            let Some(response) = response else { return };
-
-            for block in response.blocks {
-                let mut state = self.state();
-                if block.height < state.validator.chain.block_count() {
-                    continue;
-                }
-                let height = block.height;
-                let result = state
-                    .validator
-                    .verify_block(&block)
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| state.validator.commit(block).map_err(|e| e.to_string()));
-                drop(state);
-                if let Err(reason) = result {
-                    self.log(format!("bad block {height} from {}: {reason}", peer.id));
-                    return;
-                }
-                self.log(format!("fetched block {height} from {}", peer.id));
-            }
-            if self.block_count() == from_height {
-                return;
-            }
-        }
-    }
-
-    // ---- Taking turns as leader ----
-
-    fn run(&self) {
-        self.sync_from_all();
-        while !self.stopping() {
-            match self.next_step() {
-                Step::Wait => thread::sleep(POLL_INTERVAL),
-                // We may be waiting for a block the others already have.
-                Step::TimedOut => self.sync_from_all(),
-                Step::Lead { height, round } => {
-                    if let Err(reason) = self.lead(height, round) {
-                        self.log(format!("no decision on block {height}: {reason}"));
-                    }
-                }
-            }
-        }
-    }
-
-    fn next_step(&self) -> Step {
-        let mut state = self.state();
-        let ballot = state.validator.ballot();
-        if state.height != ballot.height {
-            state.height = ballot.height;
-            state.enter_round(0);
-        }
-        // Follow a leader that is already in a later round.
-        if ballot.promised_round > state.round {
-            state.enter_round(ballot.promised_round);
-        }
-        if !state.validator.has_work() {
-            state.waiting_since = None;
-            return Step::Wait;
-        }
-
-        let (height, round) = (state.height, state.round);
-        let leader = self.validators.leader(height, round);
-        let waited = state.waiting_since.get_or_insert_with(Instant::now).elapsed();
-        if waited >= self.timeout_in(self.config.round_timeout, round) {
-            state.enter_round(round.saturating_add(1));
-            drop(state);
-            self.log(format!("no block {height} from {leader} in time, trying the next leader"));
-            return Step::TimedOut;
-        }
-        if leader == self.key.public_key_id && !state.led {
-            state.led = true;
-            return Step::Lead { height, round };
-        }
-        Step::Wait
-    }
-
-    fn lead(&self, height: u64, round: u64) -> Result<(), String> {
-        let earlier = if round == 0 {
-            // Nobody can have voted before round 0, except on our own proposal
-            // if we restarted since.
-            self.state().validator.ballot().accepted
-        } else {
-            self.take_over(NewRound { height, round })?
-        };
-        let block = match earlier {
-            Some(proposal) => proposal.block,
-            None => match self.state().validator.build_block() {
-                Some(block) => block,
-                None => return Ok(()),
-            },
-        };
-        let proposal = Proposal { round, block };
-
-        // Our own vote is saved first, so after a restart we cannot propose a
-        // different block in the same round.
-        let id = &self.key.public_key_id;
-        let own_vote: Vote = self.state().validator.vote(id, &proposal);
-        if let Some(reason) = own_vote.reason {
-            return Err(reason);
-        }
-        let mut votes = vec![self.message(MessageType::Vote, &own_vote)];
-
-        let quorum = self.validators.quorum();
-        if votes.len() < quorum {
-            let message = self.message(MessageType::BlockProposal, &proposal);
-            for reply in self.broadcast(message, round) {
-                if self.validators.is_approval(&reply, &proposal.block, round) {
-                    votes.push(reply);
-                }
-                if votes.len() >= quorum {
-                    break;
-                }
-            }
-        }
-        if votes.len() < quorum {
-            return Err(format!("{} of {quorum} votes needed", votes.len()));
-        }
-
-        let transactions = proposal.block.transactions.len();
-        self.log(format!(
-            "leading round {round}: block {height} with {transactions} trade(s) approved"
-        ));
-        let commit = Commit {
-            round,
-            block: proposal.block.clone(),
-            votes,
-        };
-        self.broadcast(self.message(MessageType::BlockCommit, &commit), round);
-        self.add_block(proposal.block)
-    }
-
-    // Asks for permission to lead a later round. Returns the proposal that
-    // must be repeated, if any validator already approved one.
-    fn take_over(&self, request: NewRound) -> Result<Option<Proposal>, String> {
-        let id = &self.key.public_key_id;
-        let own = self.state().validator.promise(id, &request);
-        let mut accepted = vec![own.map_err(|e| e.to_string())?];
-
-        let quorum = self.validators.quorum();
-        if accepted.len() < quorum {
-            let message = self.message(MessageType::NewRound, &request);
-            for reply in self.broadcast(message, request.round) {
-                if let Some(promise) = reply.read::<Promise>(MessageType::Promise)
-                    && promise.granted
-                    && promise.height == request.height
-                    && promise.round == request.round
-                {
-                    accepted.push(promise.accepted);
-                }
-                if accepted.len() >= quorum {
-                    break;
-                }
-            }
-        }
-        if accepted.len() < quorum {
-            return Err(format!("{} of {quorum} validators reachable", accepted.len()));
-        }
-        Ok(accepted.into_iter().flatten().max_by_key(|p| p.round))
-    }
 }
 
-enum Step {
-    Wait,
-    TimedOut,
-    Lead { height: u64, round: u64 },
-}
-
-fn read<T: serde::de::DeserializeOwned>(message: &Message) -> Result<T, String> {
-    message
-        .read(message.message_type)
-        .ok_or_else(|| "malformed payload".to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::PostQuantumSignature;
-    use crate::storage::TestDir;
-
-    const IDS: [&str; 4] = ["V0", "V1", "V2", "V3"];
-    const TIMEOUT: Duration = Duration::from_secs(2);
-
-    fn key(id: &str) -> MLDSA {
-        MLDSA::new(id.to_string())
-    }
-
-    fn set() -> ValidatorSet {
-        ValidatorSet::new(IDS.map(key).to_vec()).unwrap()
-    }
-
-    fn trade(energy_wh: u64) -> Transaction {
-        let mut tx = Transaction::new("A".to_string(), "B".to_string(), energy_wh, &key("A"));
-        tx.buyer_signature = Some(key("B").sign(&tx.signing_data()));
-        tx
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum LinkState {
-        Up,
-        Down,
-        /// Requests arrive but the answers are lost.
-        LosesReplies,
-    }
-
-    /// A small proxy for each direction between two validators, so that
-    /// connections can fail while the validators keep running.
-    struct Links {
-        states: Arc<Mutex<[[LinkState; 4]; 4]>>,
-        addrs: Vec<Vec<SocketAddr>>,
-        stop: Arc<AtomicBool>,
-        threads: Vec<JoinHandle<()>>,
-    }
-
-    impl Links {
-        fn new(peers: &[Peer]) -> Self {
-            let states = Arc::new(Mutex::new([[LinkState::Up; 4]; 4]));
-            let stop = Arc::new(AtomicBool::new(false));
-            let mut threads = Vec::new();
-            let mut addrs = Vec::new();
-            for from in 0..4 {
-                let mut row = Vec::new();
-                for (to, peer) in peers.iter().enumerate() {
-                    let listener = TcpListener::bind((peer.addr.ip(), 0)).unwrap();
-                    listener.set_nonblocking(true).unwrap();
-                    row.push(listener.local_addr().unwrap());
-                    let (states, stop, target) = (states.clone(), stop.clone(), peer.addr);
-                    threads.push(thread::spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            let Ok((stream, _)) = listener.accept() else {
-                                thread::sleep(Duration::from_millis(2));
-                                continue;
-                            };
-                            let states = states.clone();
-                            thread::spawn(move || {
-                                let state = || states.lock().unwrap()[from][to];
-                                let _ = forward(&stream, target, state);
-                            });
-                        }
-                    }));
-                }
-                addrs.push(row);
-            }
-            Links {
-                states,
-                addrs,
-                stop,
-                threads,
-            }
+// Tells all groups about each new daily checkpoint of this one. Every node of the
+// group does it with the same ID, so it is passed on only once.
+fn tell_checkpoints(
+    key: &MLDSA,
+    group: u32,
+    validator: &ValidatorHandle,
+    overlay: &Overlay,
+    stop: &AtomicBool,
+) {
+    let mut last = (0, 0);
+    let mut last_look: Option<Instant> = None;
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(200));
+        if last_look.is_some_and(|time| time.elapsed() < Duration::from_millis(500)) {
+            continue;
         }
-
-        fn set_all(&self, state: impl Fn(usize, usize) -> LinkState) {
-            let mut states = self.states.lock().unwrap();
-            for (from, row) in states.iter_mut().enumerate() {
-                for (to, link) in row.iter_mut().enumerate() {
-                    *link = state(from, to);
-                }
-            }
+        last_look = Some(Instant::now());
+        let height = validator.read_chain(|chain| chain.checkpoints().last().map(|c| c.height));
+        let Some(height) = height else { continue };
+        let now = (height, now_ms() / REPEAT_CHECKPOINT_MS);
+        if now == last {
+            continue;
         }
-
-        /// Validators can only reach others with the same group number.
-        fn split(&self, groups: [u8; 4]) {
-            self.set_all(|from, to| {
-                if groups[from] == groups[to] {
-                    LinkState::Up
-                } else {
-                    LinkState::Down
-                }
-            });
-        }
-
-        fn reconnect(&self) {
-            self.set_all(|_, _| LinkState::Up);
-        }
-    }
-
-    impl Drop for Links {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            for thread in self.threads.drain(..) {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    fn forward(
-        stream: &TcpStream,
-        target: SocketAddr,
-        state: impl Fn() -> LinkState,
-    ) -> io::Result<()> {
-        stream.set_nonblocking(false)?;
-        network::set_timeouts(stream, TIMEOUT)?;
-        let message = network::receive(stream)?;
-        if state() == LinkState::Down {
-            return Ok(());
-        }
-        let reply = network::request(target, &message, TIMEOUT, TIMEOUT)?;
-        if state() == LinkState::Up {
-            network::send(stream, &reply)?;
-        }
-        Ok(())
-    }
-
-    struct Cluster {
-        nodes: [Option<Node>; 4],
-        peers: Vec<Peer>,
-        // If set, validators reach each other only through these.
-        links: Option<Links>,
-        dir: TestDir,
-        submitted: Mutex<Vec<String>>,
-        config: NodeConfig,
-    }
-
-    impl Cluster {
-        // Reserves four addresses and starts the given validators.
-        fn start(running: &[usize]) -> Self {
-            Self::start_in(TestDir::new(), running, false)
-        }
-
-        fn start_linked() -> Self {
-            Self::start_in(TestDir::new(), &[0, 1, 2, 3], true)
-        }
-
-        fn start_in(dir: TestDir, running: &[usize], linked: bool) -> Self {
-            // Every test gets its own loopback address (Linux accepts all of
-            // 127.0.0.0/8). On a shared one, another test could take over the
-            // port of an offline validator and pose as it.
-            let [a, b, c, ..] = *uuid::Uuid::new_v4().as_bytes();
-            let ip = std::net::Ipv4Addr::new(127, a, b, c.clamp(1, 254));
-            let listeners = IDS.map(|_| TcpListener::bind((ip, 0)).unwrap());
-            let peers: Vec<Peer> = IDS
-                .iter()
-                .zip(&listeners)
-                .map(|(id, listener)| Peer {
-                    id: id.to_string(),
-                    addr: listener.local_addr().unwrap(),
-                })
-                .collect();
-            let mut cluster = Cluster {
-                nodes: [None, None, None, None],
-                links: linked.then(|| Links::new(&peers)),
-                peers,
-                dir,
-                submitted: Mutex::new(Vec::new()),
-                config: NodeConfig {
-                    round_timeout: Duration::from_millis(500),
-                    request_timeout: Duration::from_millis(400),
-                    max_timeout_factor: 5,
-                    log: false,
-                },
-            };
-            for (i, listener) in listeners.into_iter().enumerate() {
-                if running.contains(&i) {
-                    cluster.start_node(i, listener);
-                }
-            }
-            cluster
-        }
-
-        fn start_node(&mut self, i: usize, listener: TcpListener) {
-            let mut peers = self.peers.clone();
-            if let Some(links) = &self.links {
-                for (to, peer) in peers.iter_mut().enumerate() {
-                    peer.addr = links.addrs[i][to];
-                }
-            }
-            peers.remove(i);
-            let config = self.config.clone();
-            let gateways = vec![key("A"), key("B")];
-            let dir = self.dir.0.join(IDS[i]);
-            let node = Node::start(key(IDS[i]), set(), gateways, listener, peers, &dir, config);
-            self.nodes[i] = Some(node.unwrap());
-        }
-
-        fn restart(&mut self, i: usize) {
-            // An unrelated connection may briefly hold the port.
-            for _ in 0..100 {
-                if let Ok(listener) = TcpListener::bind(self.peers[i].addr) {
-                    return self.start_node(i, listener);
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            panic!("could not bind {}", self.peers[i].addr);
-        }
-
-        fn submit(&self, i: usize, tx: &Transaction) -> Ack {
-            self.submitted.lock().unwrap().push(tx.id.clone());
-            submit_transaction(&self.peers[i], &set(), tx, &key("A"), TIMEOUT).unwrap()
-        }
-
-        fn send(&self, i: usize, message: &Message) -> Message {
-            network::request(self.peers[i].addr, message, TIMEOUT, TIMEOUT).unwrap()
-        }
-
-        fn running(&self) -> impl Iterator<Item = &Node> {
-            self.nodes.iter().flatten()
-        }
-
-        fn links(&self) -> &Links {
-            self.links.as_ref().unwrap()
-        }
-
-        fn block_counts(&self) -> Vec<u64> {
-            self.running().map(Node::block_count).collect()
-        }
-
-        // Waits until every validator has the same chain, holding exactly the
-        // submitted trades.
-        fn wait_for_all_trades(&self) {
-            let mut expected = self.submitted.lock().unwrap().clone();
-            expected.sort();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let trades = |node: &Node| {
-                let state = node.shared.state();
-                let blocks = state.validator.chain.blocks_from(0, usize::MAX);
-                let mut ids: Vec<String> = blocks
-                    .iter()
-                    .flat_map(|b| &b.transactions)
-                    .map(|tx| tx.id.clone())
-                    .collect();
-                ids.sort();
-                ids
-            };
-            while self.running().any(|n| trades(n) != expected) {
-                let counts = self.block_counts();
-                let rounds: Vec<u64> = self.running().map(|n| n.shared.state().round).collect();
-                assert!(
-                    Instant::now() < deadline,
-                    "trades missing, blocks: {counts:?}, rounds: {rounds:?}"
-                );
-                thread::sleep(POLL_INTERVAL);
-            }
-            self.wait_for(self.block_counts()[0]);
-            assert!(self.running().all(|n| n.shared.state().validator.mempool.size() == 0));
-        }
-
-        // Waits until all running nodes have exactly this many identical blocks.
-        fn wait_for(&self, count: u64) {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while self.running().any(|n| n.block_count() < count) {
-                let counts: Vec<_> = self.running().map(|n| n.block_count()).collect();
-                assert!(Instant::now() < deadline, "stuck at {counts:?}, expected {count}");
-                thread::sleep(POLL_INTERVAL);
-            }
-            let tips: Vec<_> = self
-                .running()
-                .map(|n| n.shared.state().validator.chain.tip_hash())
-                .collect();
-            if tips.iter().any(|t| *t != tips[0]) {
-                let submitted = self.submitted.lock().unwrap();
-                for node in self.running() {
-                    let state = node.shared.state();
-                    let blocks = state.validator.chain.blocks_from(0, usize::MAX);
-                    let foreign = blocks
-                        .iter()
-                        .flat_map(|b| &b.transactions)
-                        .filter(|tx| !submitted.contains(&tx.id))
-                        .count();
-                    eprintln!("{} blocks, {foreign} trades not from this test", blocks.len());
-                }
-                panic!("chains differ");
-            }
-            assert!(self.running().all(|n| n.block_count() == count));
-        }
-    }
-
-    fn assert_refused(reply: &Message, expected: &str) {
-        let ack: Ack = reply.read(MessageType::Ack).unwrap();
-        assert!(!ack.accepted);
-        assert!(ack.reason.unwrap().contains(expected));
-    }
-
-    #[test]
-    fn trade_sent_to_one_validator_reaches_all() {
-        let cluster = Cluster::start(&[0, 1, 2, 3]);
-        for i in 0..5 {
-            assert!(cluster.submit(i % 4, &trade(i as u64 + 1)).accepted);
-            cluster.wait_for(i as u64 + 1);
-        }
-    }
-
-    #[test]
-    fn refuses_bad_trades() {
-        let cluster = Cluster::start(&[0, 1, 2, 3]);
-        let mut offer = trade(1);
-        offer.buyer_signature = None;
-        let ack = cluster.submit(0, &offer);
-        assert_eq!(ack.reason.unwrap(), "not confirmed by the buyer");
-
-        let tx = trade(1);
-        assert!(cluster.submit(0, &tx).accepted);
-        cluster.wait_for(1);
-        assert_eq!(cluster.submit(3, &tx).reason.unwrap(), "duplicate transaction ID");
-    }
-
-    #[test]
-    fn offline_leader_is_skipped_and_catches_up_later() {
-        let mut cluster = Cluster::start(&[1, 2, 3]);
-        // More blocks than one sync response holds. V0 should lead 0, 4 and 8.
-        for i in 0..9 {
-            assert!(cluster.submit(1, &trade(i + 1)).accepted);
-            cluster.wait_for(i + 1);
-        }
-
-        cluster.restart(0);
-        cluster.wait_for(9);
-
-        // With V1 gone, the returned V0 is needed for a majority.
-        cluster.nodes[1] = None;
-        assert!(cluster.submit(2, &trade(100)).accepted);
-        cluster.wait_for(10);
-    }
-
-    #[test]
-    fn waits_without_a_majority() {
-        let mut cluster = Cluster::start(&[0, 1]);
-        assert!(cluster.submit(0, &trade(1)).accepted);
-        thread::sleep(Duration::from_millis(1500));
-        cluster.wait_for(0);
-
-        cluster.restart(2);
-        cluster.wait_for(1);
-    }
-
-    #[test]
-    fn accepted_trade_survives_a_restart() {
-        // Only V0 is running, so nobody else can have the trade.
-        let mut cluster = Cluster::start(&[0]);
-        assert!(cluster.submit(0, &trade(1)).accepted);
-        cluster.nodes[0] = None;
-
-        for i in [1, 2, 3] {
-            cluster.restart(i);
-        }
-        cluster.restart(0);
-        cluster.wait_for(1);
-    }
-
-    #[test]
-    fn replacement_leader_repeats_a_block_that_may_be_approved() {
-        // V0 proposed a block that V0, V2 and V3 approved. V0 saved it, then
-        // went offline before telling anyone.
-        let dir = TestDir::new();
-        let open = |id: &str| {
-            Validator::open(set(), vec![key("A"), key("B")], &dir.0.join(id)).unwrap()
-        };
-        let mut v0 = open("V0");
-        let block = v0.chain.build_next(vec![trade(1)]);
-        let proposal = Proposal { round: 0, block };
-        assert!(v0.vote("V0", &proposal).approve);
-        v0.commit(proposal.block.clone()).unwrap();
-        for id in ["V2", "V3"] {
-            assert!(open(id).vote("V0", &proposal).approve);
-        }
-        drop(v0);
-
-        // V1 knows nothing of that block and has a trade of its own.
-        let mut cluster = Cluster::start_in(dir, &[1, 2, 3], false);
-        assert!(cluster.submit(1, &trade(2)).accepted);
-        cluster.wait_for(2);
-        cluster.restart(0);
-        cluster.wait_for(2);
-
-        let node = cluster.nodes[1].as_ref().unwrap();
-        let state = node.shared.state();
-        let first = &state.validator.chain.blocks_from(0, 1)[0];
-        assert_eq!(first.block_hash, proposal.block.block_hash);
-    }
-
-    #[test]
-    fn refuses_unauthorized_messages() {
-        let cluster = Cluster::start(&[0]);
-        let request = SyncRequest { from_height: 0 };
-
-        let message = Message::new(MessageType::SyncRequest, &request, &key("A"));
-        assert_refused(&cluster.send(0, &message), "not a validator");
-
-        let mut forged = message;
-        forged.sender = "V1".to_string();
-        assert_refused(&cluster.send(0, &forged), "invalid message signature");
-
-        let message = Message::new(MessageType::Transaction, &trade(1), &key("stranger"));
-        assert_refused(&cluster.send(0, &message), "unknown sender");
-
-        let message = Message::new(MessageType::BlockProposal, &request, &key("V1"));
-        assert_refused(&cluster.send(0, &message), "malformed payload");
-    }
-
-    #[test]
-    fn refuses_commit_without_enough_votes() {
-        let cluster = Cluster::start(&[0]);
-        let block = Block::new(0, "0".repeat(64), vec![trade(1)]);
-        let vote = Vote {
-            height: 0,
-            round: 0,
-            block_hash: block.block_hash.clone(),
-            approve: true,
-            reason: None,
-        };
-        let commit = |voters: &[&str]| {
-            let votes = voters
-                .iter()
-                .map(|id| Message::new(MessageType::Vote, &vote, &key(id)))
-                .collect();
-            let commit = Commit {
-                round: 0,
-                block: block.clone(),
-                votes,
-            };
-            Message::new(MessageType::BlockCommit, &commit, &key("V1"))
-        };
-
-        assert_refused(&cluster.send(0, &commit(&["V1", "V2"])), "not enough valid votes");
-        cluster.wait_for(0);
-
-        cluster.send(0, &commit(&["V1", "V2", "V3"]));
-        cluster.wait_for(1);
-    }
-
-    #[test]
-    fn slow_validators_still_agree_on_a_full_block() {
-        // Handling a full block takes much longer than these timeouts.
-        let mut cluster = Cluster::start(&[]);
-        cluster.config.round_timeout = Duration::from_millis(120);
-        cluster.config.request_timeout = Duration::from_millis(40);
-        cluster.config.max_timeout_factor = 50;
-        cluster.restart(0);
-        for wh in 1..=100 {
-            assert!(cluster.submit(0, &trade(wh)).accepted);
-        }
-        for i in 1..4 {
-            cluster.restart(i);
-        }
-        cluster.wait_for_all_trades();
-    }
-
-    #[test]
-    fn even_split_stops_until_reconnected() {
-        let cluster = Cluster::start_linked();
-        assert!(cluster.submit(0, &trade(1)).accepted);
-        cluster.wait_for(1);
-
-        cluster.links().split([0, 0, 1, 1]);
-        // Each half gets its own trades, but neither has a majority.
-        for i in 0..4 {
-            assert!(cluster.submit(i, &trade(10 + i as u64)).accepted);
-        }
-        thread::sleep(Duration::from_millis(2500));
-        assert_eq!(cluster.block_counts(), [1, 1, 1, 1]);
-
-        cluster.links().reconnect();
-        cluster.wait_for_all_trades();
-    }
-
-    #[test]
-    fn isolated_leader_cannot_add_blocks_and_catches_up() {
-        let cluster = Cluster::start_linked();
-        // V0 leads block 0, but nobody can reach it and it can reach nobody.
-        cluster.links().split([0, 1, 1, 1]);
-        assert!(cluster.submit(0, &trade(1)).accepted);
-        for wh in 2..=7 {
-            assert!(cluster.submit(1, &trade(wh)).accepted);
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while cluster.block_counts()[1..].iter().any(|c| *c < wh - 1) {
-                assert!(Instant::now() < deadline, "majority is stuck");
-                thread::sleep(POLL_INTERVAL);
-            }
-        }
-        assert_eq!(cluster.block_counts(), [0, 6, 6, 6]);
-
-        cluster.links().reconnect();
-        cluster.wait_for_all_trades();
-    }
-
-    #[test]
-    fn unreliable_connections_never_split_the_chain() {
-        let cluster = Cluster::start_linked();
-        for step in 0..60 {
-            let random = *uuid::Uuid::new_v4().as_bytes();
-            cluster.links().set_all(|from, to| match random[from * 4 + to] % 4 {
-                0 | 1 => LinkState::Up,
-                2 => LinkState::Down,
-                _ => LinkState::LosesReplies,
-            });
-            assert!(cluster.submit(step % 4, &trade(step as u64 + 1)).accepted);
-            thread::sleep(Duration::from_millis(60));
-        }
-        cluster.links().reconnect();
-        // Chains only grow, so equal chains now mean they never differed.
-        cluster.wait_for_all_trades();
+        let checkpoint = validator.read_chain(|chain| chain.signed_checkpoint());
+        let Ok(Some(checkpoint)) = checkpoint else { continue };
+        let id = Sha256::new()
+            .chain_update(format!("{group} {} {}", now.1, checkpoint.header.hash()))
+            .finalize();
+        let news = GroupCheckpoint { group, checkpoint };
+        let message = Message::new(MessageType::Checkpoint, &news, key);
+        let id = id[..16].try_into().expect("a SHA-256 hash has 32 bytes");
+        overlay.tell_everyone(id, message);
+        last = now;
     }
 }
