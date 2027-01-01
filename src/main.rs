@@ -29,7 +29,7 @@ use energy::{EnergyConfig, Reading, archive};
 use network::{Ack, Message, MessageType};
 use node::{Node, NodeConfig, NodeStatus};
 use registry::{Cable, NetworkFile, NodeInfo, Registry, is_valid_id};
-use rollup::Periods;
+use rollup::{Level, Periods};
 use settlement::TradeProof;
 use testing::stress::{self, Mode};
 use transaction::Transaction;
@@ -60,6 +60,11 @@ const USAGE: &str = "Usage:
                                          the hourly blocks (default: today)
   electro-share day <node> [date]        the checkpoint of a day, e.g. 2026-01-31
 
+  electro-share week|month|year|decade <node> [first day]
+                                         the checkpoint of a longer time, e.g.
+                                         month Node_001 2026-01-01 (default: the
+                                         last one that is over)
+
   electro-share prove <trade ID>         save a proof of a settled trade to a file
   electro-share verify <file>            check such a proof, only needs public keys
 
@@ -83,11 +88,11 @@ Settings, as environment variables:
   ELECTRO_SHARE_MAX_PRICE           most to pay for 1 kWh, in paisa (default 2000)
   ELECTRO_SHARE_KEEP_SECONDS        how long to keep settlement blocks after rolling
                                     them up (default 86400, one day)
-  ELECTRO_SHARE_KEEP_HOURLY_SECONDS the same for hourly blocks (default 604800, one
-                                    week). Daily checkpoints are kept forever
+  ELECTRO_SHARE_KEEP_HOURLY_SECONDS the same for hourly blocks (default 0: until
+                                    their day and settlement blocks are done)
   ELECTRO_SHARE_KEEP_TRADES_SECONDS how long to keep own proven trades (default
                                     604800, one week)
-  ELECTRO_SHARE_ARCHIVE_MB          most space for them (default 4000)
+  ELECTRO_SHARE_ARCHIVE_MB          most space for them (default 1000)
   ELECTRO_SHARE_CHECK_SECONDS       how often to look for own settlements in the
                                     chain (default 10)
   ELECTRO_SHARE_BLOCK_MS            shortest time between blocks (default 1000)
@@ -143,8 +148,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         args[..],
         ["node" | "status" | "prove" | "verify", _]
             | ["reading", _, _, _]
-            | ["hour" | "energy" | "day" | "trade", _]
-            | ["hour" | "energy" | "day" | "trade", _, _]
+            | ["hour" | "energy" | "day" | "week" | "month" | "year" | "decade" | "trade", _]
+            | ["hour" | "energy" | "day" | "week" | "month" | "year" | "decade" | "trade", _, _]
     ) {
         return Err(USAGE.into());
     }
@@ -166,6 +171,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["energy", id, date] => site.print_energy(id, Some(date)),
         ["day", id] => site.print_day(id, None),
         ["day", id, date] => site.print_day(id, Some(date)),
+        [name @ ("week" | "month" | "year" | "decade"), id] => site.print_period(id, name, None),
+        [name @ ("week" | "month" | "year" | "decade"), id, from] => site.print_period(id, name, Some(from)),
         ["prove", id] => prove(&site, id),
         ["verify", file] => verify(&site, Path::new(file)),
         ["trade", energy_wh] => site.send_trade(energy_wh.parse()?, &site.first_node()?),
@@ -404,7 +411,10 @@ impl Site {
         println!("  internet:          connected to {}", connected.join(", "));
         println!("  traffic:           {} sent, {} received", size(sent_bytes), size(received_bytes));
         println!("  blocks:            {} ({} pruned)", chain.block_count, chain.oldest_block);
-        println!("  checkpoints:       {}", chain.checkpoints);
+        println!(
+            "  checkpoints:       {} (and {} of longer times)",
+            chain.checkpoints, chain.periods
+        );
         println!("  pending:           {}", chain.pending);
         println!("  total energy:      {}", kwh(chain.state.total_energy_wh));
         print_balances(&chain.state.balances);
@@ -480,6 +490,27 @@ impl Site {
         }
         println!("  balances at the end of the day:");
         print_balances(&day.account_balances);
+        Ok(())
+    }
+
+    fn print_period(&self, id: &str, name: &str, from: Option<&str>) -> Result<(), Box<dyn Error>> {
+        let level = Level::ALL.into_iter().find(|level| level.name() == name);
+        let level = level.ok_or("not a week, month, year or decade")?;
+        let request = LedgerRequest::Period(level, from.map(str::to_string));
+        let LedgerResponse::Period(Some(period)) = self.ledger(id, &request)? else {
+            return Err(format!("no checkpoint of this {name} here").into());
+        };
+        if !period.verify(&self.registry.validators(self.registry.node(id)?.group)?) {
+            return Err(format!("{id} sent an INVALID checkpoint").into());
+        }
+        let header = &period.header;
+        println!("Checkpoint of the {name} from {} until {}", header.from, header.until);
+        println!("  total:       {} for {}", kwh(header.total_energy_wh), rupees(header.total_price));
+        println!("  replaces:    {} shorter checkpoints", header.roots.len());
+        println!("  signed by:   {}", signers(&Some(period.confirmed_by.approval)));
+        println!("  state hash:  {}", header.state_hash);
+        println!("  balances at the end of the {name}:");
+        print_balances(&period.account_balances);
         Ok(())
     }
 

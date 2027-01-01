@@ -39,7 +39,7 @@ src/
 ├── local/           RS-485 links to nearby homes
 ├── energy/          allocation, trades, settlements, own archive
 ├── validator/       consensus, blocks, voting, chain
-├── rollup/          hourly blocks and daily checkpoints
+├── rollup/          hourly blocks, and days to decades
 ├── storage/         files, pruning, crash-safe journal
 ├── testing/         networks of many processes, benchmarks
 ├── overlay.rs       partial mesh over the internet
@@ -280,7 +280,7 @@ Message types:
 - `SETTLEMENT`, `PROOF_REQUEST` / `PROOF_RESPONSE` (from edge nodes)
 - `TRADE_OFFER` / `TRADE_ANSWER`, `SETTLEMENT_OFFER` / `SETTLEMENT_ANSWER` (between edge nodes)
 - `READING` (from the inverter to its own edge node)
-- `LEDGER_REQUEST` / `LEDGER_RESPONSE` (hourly blocks and daily checkpoints)
+- `LEDGER_REQUEST` / `LEDGER_RESPONSE` (hourly blocks, and checkpoints of days to decades)
 - `STATE_REQUEST` / `STATE_RESPONSE`
 - `ACK`
 
@@ -354,7 +354,7 @@ Development results (all validators on one PC, not a benchmark): 5000 trades at 
 
 This replaces the roles described in earlier phases. There are no separate edge nodes and validators any more.
 
-**One node = one solar inverter + full blockchain node + validator.** Target: 2 cores, at most 1 GB RAM, 16 GB storage. The network grows by adding nodes.
+**One node = one solar inverter + full blockchain node + validator.** Target: 2 cores, at most 1 GB RAM, 8 GB storage. The network grows by adding nodes.
 ```
         Solar inverter
               |
@@ -399,6 +399,12 @@ Surplus is reserved before it is offered, so the same energy is never promised t
 | Settlement block | Settlements of a group, with votes | At most one per second |
 | Hourly block | Hour ID, start and end, totals, sellers and buyers, settlement IDs, Merkle root, balance changes, validator signatures | Every hour |
 | Daily checkpoint | Date, energy, balances, 24 hourly roots, state hash, validator signatures | Every day |
+| Weekly checkpoint | Totals, balances, state hash, hashes of its days | Monday to Sunday, cut at the end of a month |
+| Monthly checkpoint | The same, hashes of its weeks | Every calendar month |
+| Yearly checkpoint | The same, hashes of its months | Every calendar year |
+| 10-year checkpoint | The same, hashes of its years | Every ten years, from the first year of the chain |
+
+Weeks and everything longer are rolled up with the first daily checkpoint after their end.
 
 Energy is stored in Wh and money in paisa, as whole numbers.
 
@@ -410,9 +416,13 @@ Pruning compresses history. It does not lose what is needed to verify it.
 |---|---|
 | Signatures of single settlements | Until their hour is over. After that the votes on the hour prove them (about 10 times smaller) |
 | Settlement blocks | 1 day after their hour, and always until the daily checkpoint |
-| Hourly blocks | 1 week |
-| A node's own trades, with proofs | 1 week, at most 4 GB |
-| Daily checkpoints, Merkle roots, state hashes | Forever |
+| Hourly blocks | Until the daily checkpoint, and as long as their settlement blocks |
+| A node's own trades, with proofs | 1 week, at most 1 GB |
+| Daily checkpoints | Until their week is rolled up |
+| Weekly, monthly and yearly checkpoints | Until the next longer one replaces them |
+| 10-year checkpoints | Forever |
+
+Each daily checkpoint contains the hashes of all longer checkpoints and days that are kept, so the votes for it confirm them too. `week`, `month`, `year` and `decade` show them and check those votes.
 
 `prove` saves a trade with its proof to a file that anyone with the validators' public keys can check. To prove a trade after more than a week, save that file in time.
 
@@ -435,7 +445,7 @@ cargo run --release -- keygen 2 4                      # test network: 2 groups 
 cargo run --release -- keygen Node_001                 # key of one real device
 cargo run --release -- node Node_001
 cargo run --release -- reading Node_001 5000 3000      # generated and used Wh
-cargo run --release -- status Node_001                 # also: hour, energy, day
+cargo run --release -- status Node_001                 # also: hour, energy, day, week, month, year, decade
 cargo run --release -- prove <trade ID>
 cargo run --release -- verify proof_<trade ID>.json
 cargo run --release -- network 2 4 1000 --kill         # groups, size, trades each
@@ -475,7 +485,7 @@ Results with real signatures, all nodes on one development PC (12 threads, one d
 - ✅ 100 validators run together.
 - ❌ **10,000 TPS has not been measured.** It follows from 25 groups x 400 TPS, if every node has its own device. Proving it needs more machines.
 
-Reliability on this version: 112 tests pass. 4,000 trades with about 70 random kills lost no energy and no proof (3 runs). The outage and full-disk tests pass.
+Reliability on this version: 116 tests pass. 4,000 trades with about 70 random kills lost no energy and no proof (3 runs). The outage and full-disk tests pass.
 
 Still to measure: hourly and daily rollup time, consensus latency, signature time, and all of the above on the real device.
 
@@ -483,7 +493,7 @@ Still to measure: hourly and daily rollup time, consensus latency, signature tim
 
 ## Phase 10 - Edge Optimization
 
-Target: 2 cores, 1 GB RAM, 16 GB storage, Linux on ARM.
+Target: 2 cores, 1 GB RAM, 8 GB storage, Buildroot Linux on ARM.
 
 Done:
 

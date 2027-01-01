@@ -10,8 +10,8 @@ use crate::validator::block::{Block, BlockError, Rollups, record_hashes};
 use crate::validator::consensus::Commit;
 use crate::merkle;
 use crate::rollup::{
-    Checkpoint, CheckpointHeader, DailyCheckpoint, HourlyBlock, HourlyHeader, LastBlock, OpenDay,
-    OpenHour, Periods,
+    Checkpoint, CheckpointHeader, DailyCheckpoint, History, HourlyBlock, HourlyHeader, LastBlock,
+    Level, OpenDay, OpenHour, PeriodCheckpoint, PeriodHeader, Periods,
 };
 use crate::settlement::{Amounts, Approval, ChainProof, Record, SignedCheckpoint, SignedHour};
 use crate::storage::{Storage, StorageError};
@@ -51,7 +51,9 @@ pub struct ChainConfig {
     /// hourly block. Never deleted before a daily checkpoint covers them.
     /// Nodes must fetch their proofs within this time.
     pub keep_blocks_for: Duration,
-    /// The same for hourly blocks. Daily checkpoints are kept forever.
+    /// How long hourly blocks are kept at least. They always stay until a daily
+    /// checkpoint covers them, and as long as their settlement blocks. Checkpoints
+    /// stay until they are rolled up into a longer one, and decades forever.
     pub keep_hours_for: Duration,
 }
 
@@ -60,7 +62,7 @@ impl Default for ChainConfig {
         ChainConfig {
             periods: Periods::default(),
             keep_blocks_for: Duration::from_secs(24 * 60 * 60),
-            keep_hours_for: Duration::from_secs(7 * 24 * 60 * 60),
+            keep_hours_for: Duration::ZERO,
         }
     }
 }
@@ -89,8 +91,8 @@ pub struct Balance {
     pub paid: u64,
 }
 
-/// The result of all blocks so far. Together with the checkpoint headers, this
-/// is all that must be kept forever.
+/// The result of all blocks so far. Together with the history of checkpoints,
+/// this is all that must be kept forever.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub total_energy_wh: u64,
@@ -141,8 +143,6 @@ impl State {
 /// Everything a validator needs to join without the pruned blocks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
-    /// All earlier checkpoints, oldest first.
-    pub headers: Vec<CheckpointHeader>,
     pub checkpoint: Checkpoint,
     /// The first block after the checkpoint. It contains the hash of the
     /// checkpoint, so its votes prove that a majority agreed to it.
@@ -243,7 +243,7 @@ pub struct Blockchain {
     // The finished hours of the same blocks.
     hours: VecDeque<HourlyHeader>,
     state: State,
-    headers: Vec<CheckpointHeader>,
+    history: History,
     // Both only exist if they have settlements, so a quiet network adds no
     // blocks.
     open_hour: Option<OpenHour>,
@@ -268,10 +268,9 @@ impl Blockchain {
             let checkpoints = chain.storage.state_heights()?;
             if let Some(height) = checkpoints.into_iter().find(|height| height >= first) {
                 let checkpoint = chain.storage.load_checkpoint(height)?;
-                let headers = chain.storage.load_headers(height)?;
-                let path = chain.storage.header_path(height);
+                let path = chain.storage.state_path(height);
                 chain
-                    .start_from(headers, checkpoint)
+                    .start_from(checkpoint)
                     .map_err(|reason| StorageError::InvalidFile { path, reason })?;
                 chain.load_history(*first)?;
             }
@@ -352,7 +351,7 @@ impl Blockchain {
             shrunk: 0,
             hours: VecDeque::new(),
             state: State::default(),
-            headers: Vec::new(),
+            history: History::default(),
             open_hour: None,
             open_day: None,
             due: None,
@@ -362,24 +361,16 @@ impl Blockchain {
 
     // Continues from a checkpoint instead of the first block. That a majority
     // agreed to it is checked with the next block, which contains its hash.
-    fn start_from(
-        &mut self,
-        headers: Vec<CheckpointHeader>,
-        checkpoint: Checkpoint,
-    ) -> Result<(), String> {
-        let (mut height, mut hash) = (0, String::new());
-        for header in headers.iter().chain([&checkpoint.header]) {
-            if header.start != height || header.previous != hash || header.height <= height {
-                return Err("checkpoints do not follow each other".to_string());
-            }
-            (height, hash) = (header.height, header.hash());
+    fn start_from(&mut self, checkpoint: Checkpoint) -> Result<(), String> {
+        if !checkpoint.history.leads_to(&checkpoint.header) {
+            return Err("checkpoints do not follow each other".to_string());
         }
         if merkle::hash_json(&checkpoint.state) != checkpoint.header.state_hash {
             return Err("state does not match its hash".to_string());
         }
-        self.base = height;
+        self.base = checkpoint.header.height;
         self.state = checkpoint.state.clone();
-        self.headers = headers;
+        self.history = checkpoint.history.clone();
         self.due = Some(checkpoint);
         Ok(())
     }
@@ -402,8 +393,25 @@ impl Blockchain {
         &self.state
     }
 
+    /// The daily checkpoints of weeks that are not rolled up yet.
     pub fn checkpoints(&self) -> &[CheckpointHeader] {
-        &self.headers
+        &self.history.days
+    }
+
+    /// The decades, years, months and weeks that are kept.
+    pub fn periods(&self) -> &[PeriodHeader] {
+        &self.history.periods
+    }
+
+    /// A week, month, year or decade by its first day, or by default the last one.
+    pub fn period(
+        &self,
+        level: Level,
+        from: Option<&str>,
+    ) -> Result<Option<PeriodCheckpoint>, StorageError> {
+        let mut headers = self.periods().iter().rev().filter(|header| header.level == level);
+        let header = headers.find(|header| from.is_none_or(|from| header.from == from));
+        header.map_or(Ok(None), |header| self.storage.load_period(level, header.height))
     }
 
     /// The readable ledger of an hour, by default of the last finished one. The
@@ -425,8 +433,8 @@ impl Blockchain {
         date: Option<&str>,
     ) -> Result<Option<DailyCheckpoint>, StorageError> {
         let header = match date {
-            None => self.headers.last(),
-            Some(date) => self.headers.iter().rev().find(|header| header.date == date),
+            None => self.checkpoints().last(),
+            Some(date) => self.checkpoints().iter().rev().find(|header| header.date == date),
         };
         header.map_or(Ok(None), |header| self.storage.load_daily(header.height))
     }
@@ -441,11 +449,10 @@ impl Blockchain {
 
     /// The newest checkpoint, for validators that need already pruned blocks.
     pub fn snapshot(&self) -> Result<Option<Snapshot>, StorageError> {
-        let Some((newest, earlier)) = self.headers.split_last() else {
+        let Some(newest) = self.checkpoints().last() else {
             return Ok(None);
         };
         Ok(Some(Snapshot {
-            headers: earlier.to_vec(),
             checkpoint: self.storage.load_checkpoint(newest.height)?,
             commit: self.storage.load_block(newest.height)?,
         }))
@@ -453,7 +460,7 @@ impl Blockchain {
 
     /// Replaces the chain by a newer snapshot whose votes were checked.
     pub fn restore(&mut self, snapshot: Snapshot) -> Result<(), ChainError> {
-        let Snapshot { headers, checkpoint, commit } = snapshot;
+        let Snapshot { checkpoint, commit } = snapshot;
         let height = checkpoint.header.height;
         if height <= self.block_count() {
             return Err(ChainError::InvalidSnapshot("older than this chain".to_string()));
@@ -461,19 +468,17 @@ impl Blockchain {
         // Checked on a copy, so that a bad snapshot changes nothing.
         let mut chain = Self::empty(self.storage.clone(), self.config.clone());
         chain
-            .start_from(headers, checkpoint.clone())
+            .start_from(checkpoint.clone())
             .map_err(ChainError::InvalidSnapshot)?;
         let closing = chain.verify(&commit.block).map_err(ChainError::Rejected)?;
 
         // If this is cut short, the validator starts empty and syncs again.
         self.storage.remove_all_blocks().map_err(ChainError::Storage)?;
-        for header in &chain.headers {
-            self.storage.save_header(header).map_err(ChainError::Storage)?;
-        }
         let approval = Approval::from(&commit);
         self.storage.save_checkpoint(&checkpoint, approval).map_err(ChainError::Storage)?;
         self.storage.save(&commit).map_err(ChainError::Storage)?;
         chain.push(&commit.block, closing);
+        chain.storage.remove_rolled_up(&chain.history);
         *self = chain;
         Ok(())
     }
@@ -596,7 +601,7 @@ impl Blockchain {
                     hash: last.hash.clone(),
                     timestamp: last.timestamp.clone(),
                 };
-                Some(open.close(periods, state, last, self.headers.last()))
+                Some(open.close(periods, state, last, &self.history))
             }
             (open, _) => {
                 day = open;
@@ -627,11 +632,38 @@ impl Blockchain {
             self.storage.save_hour(hour.header.hour_id, &hour).map_err(ChainError::Storage)?;
         }
         if let Some(checkpoint) = &closing.checkpoint {
+            self.save_periods(checkpoint, commit).map_err(ChainError::Storage)?;
             self.storage.save_checkpoint(checkpoint, commit.into()).map_err(ChainError::Storage)?;
         }
         self.storage.save(commit).map_err(ChainError::Storage)?;
+        let is_checkpoint = closing.checkpoint.is_some();
         self.push(&commit.block, closing);
+        if is_checkpoint {
+            self.storage.remove_rolled_up(&self.history);
+        }
         self.prune(self.tip_ms());
+        Ok(())
+    }
+
+    // Saves the weeks and longer times that are new in this checkpoint.
+    fn save_periods(&self, checkpoint: &Checkpoint, commit: &Commit) -> Result<(), StorageError> {
+        for header in &checkpoint.history.periods {
+            if self.history.periods.contains(header) {
+                continue;
+            }
+            // Missing if we were offline at its end. Others have them.
+            let Some(account_balances) = self.storage.balances_at(header.height)? else {
+                continue;
+            };
+            self.storage.save_period(&PeriodCheckpoint {
+                header: header.clone(),
+                account_balances,
+                confirmed_by: SignedCheckpoint {
+                    header: checkpoint.header.clone(),
+                    approval: commit.into(),
+                },
+            })?;
+        }
         Ok(())
     }
 
@@ -719,7 +751,8 @@ impl Blockchain {
         }
         self.open_day = closing.day;
         if let Some(checkpoint) = closing.checkpoint {
-            self.headers.push(checkpoint.header);
+            self.history = checkpoint.history;
+            self.history.days.push(checkpoint.header);
             self.state = checkpoint.state;
         }
         let time = time_ms(&block.timestamp).unwrap_or(0);
@@ -744,7 +777,7 @@ impl Blockchain {
     /// Removes settlement blocks and hourly blocks that are old enough. What a
     /// daily checkpoint does not cover yet always stays.
     pub fn prune(&mut self, now_ms: u64) {
-        let Some(newest) = self.headers.last().map(|header| header.height) else {
+        let Some(newest) = self.checkpoints().last().map(|header| header.height) else {
             return;
         };
         // Counted from the block that contains the hourly block. Only then can
@@ -761,8 +794,8 @@ impl Blockchain {
         {
             self.storage.remove_blocks_before(height);
             // The state is needed to start from the remaining blocks.
-            let mut checkpoints = self.headers.iter().map(|header| header.height);
-            if let Some(checkpoint) = checkpoints.find(|checkpoint| *checkpoint >= height) {
+            let states = self.storage.state_heights().unwrap_or_default();
+            if let Some(checkpoint) = states.into_iter().find(|state| *state >= height) {
                 self.storage.remove_states_before(checkpoint);
             }
             self.recent.drain(..(height - self.base) as usize);
@@ -817,7 +850,7 @@ impl Blockchain {
 
     /// The newest daily checkpoint with the votes for it.
     pub fn signed_checkpoint(&self) -> Result<Option<SignedCheckpoint>, StorageError> {
-        let Some(header) = self.headers.last() else {
+        let Some(header) = self.checkpoints().last() else {
             return Ok(None);
         };
         let next = self.storage.load_block(header.height)?;
@@ -1196,7 +1229,7 @@ mod tests {
         run_hours(&mut chain, 24..=26);
         assert_eq!((chain.oldest_block(), chain.block_count()), (24, 27));
         let count = |kind| files(&dir, kind);
-        assert_eq!((count("block_"), count("hour_"), count("day_"), count("state_")), (3, 26, 1, 1));
+        assert_eq!((count("block_"), count("hour_"), count("day_"), count("state_")), (3, 2, 1, 1));
         let total = 1000 + (1..=26).sum::<u64>();
         assert_eq!(chain.state().total_energy_wh, total);
 
@@ -1245,9 +1278,11 @@ mod tests {
     }
 
     #[test]
-    fn hourly_blocks_are_kept_longer_than_settlement_blocks() {
+    fn hourly_blocks_can_be_kept_longer_than_settlement_blocks() {
         let dir = TestDir::new();
-        let mut chain = open(&dir, false);
+        let week = Duration::from_secs(7 * 24 * 60 * 60);
+        let config = ChainConfig { keep_hours_for: week, ..config(false) };
+        let mut chain = Blockchain::open_with(&dir.0, config).unwrap();
         for day in 0..10 {
             add_at(&mut chain, &at(day * 24 + 12, 0), vec![trade(1)]);
         }
@@ -1257,9 +1292,10 @@ mod tests {
         };
         let kept: Vec<u64> = (0..10).filter(|day| has(&chain, *day)).collect();
         assert_eq!(kept, [2, 3, 4, 5, 6, 7, 8]);
-        // Checkpoints stay.
-        assert!(chain.daily_checkpoint(Some("2026-01-01")).unwrap().is_some());
-        assert_eq!(files(&dir, "day_"), 9);
+        // The first four days, Thursday to Sunday, are a week by now.
+        assert!(chain.daily_checkpoint(Some("2026-01-01")).unwrap().is_none());
+        assert!(chain.daily_checkpoint(Some("2026-01-08")).unwrap().is_some());
+        assert_eq!((files(&dir, "day_"), files(&dir, "week_")), (5, 1));
         assert_eq!(files(&dir, "state_"), 2);
         assert_eq!(files(&dir, "block_"), 2);
     }
@@ -1340,11 +1376,11 @@ mod tests {
         change(&dir, "state_24.json", "\"sold_wh\":276", "\"sold_wh\":999");
         assert!(error(&dir).contains("state does not match"), "{}", error(&dir));
         let dir = make();
-        change(&dir, "header_24.json", "\"start\":0", "\"start\":1");
+        change(&dir, "state_24.json", "\"start\":0", "\"start\":1");
         assert!(error(&dir).contains("do not follow"), "{}", error(&dir));
         // Changed consistently, but the next block contains the original hash.
         let dir = make();
-        change(&dir, "header_24.json", "\"total_price\":", "\"total_price\":1");
+        change(&dir, "state_24.json", "\"total_price\":", "\"total_price\":1");
         assert!(error(&dir).contains("checkpoint does not match"), "{}", error(&dir));
         let dir = make();
         fs::remove_file(dir.0.join("state_24.json")).unwrap();
@@ -1386,7 +1422,7 @@ mod tests {
         bad.checkpoint.header.total_price += 1;
         assert!(matches!(chain.restore(bad), Err(ChainError::Rejected(_))));
         let mut bad = snapshot.clone();
-        bad.headers.clear();
+        bad.checkpoint.history = History::default();
         assert!(matches!(chain.restore(bad), Err(ChainError::InvalidSnapshot(_))));
         assert_eq!((chain.block_count(), open(&other, true).block_count()), (1, 1));
 
@@ -1522,5 +1558,147 @@ mod tests {
         assert_eq!(chain.check(&block), Err(expected));
         let Record::Trade(first) = first else { panic!("not a trade") };
         assert!(chain.is_expired(&first));
+    }
+
+    // One trade at noon of each of these days, of as many Wh as the day.
+    fn run_days(chain: &mut Blockchain, days: std::ops::RangeInclusive<u64>) {
+        for day in days {
+            add_at(chain, &at(day * 24 + 12, 0), vec![trade(day + 1)]);
+        }
+    }
+
+    fn levels(chain: &Blockchain) -> [usize; 4] {
+        Level::ALL.map(|level| chain.periods().iter().filter(|p| p.level == level).count())
+    }
+
+    #[test]
+    fn days_become_weeks_months_and_years() {
+        let (dir, late) = (TestDir::new(), TestDir::new());
+        let mut chain = open(&dir, false);
+        // 2026 begins on a Thursday, so the first week has four days.
+        run_days(&mut chain, 0..=4);
+        // A week is rolled up with the first checkpoint after it.
+        assert_eq!((levels(&chain), chain.checkpoints().len()), ([0, 0, 0, 0], 4));
+        run_days(&mut chain, 5..=5);
+        assert_eq!((levels(&chain), chain.checkpoints().len()), ([1, 0, 0, 0], 1));
+        let week = chain.period(Level::Week, None).unwrap().unwrap();
+        assert_eq!((week.header.from.as_str(), week.header.until.as_str()), ("2026-01-01", "2026-01-05"));
+        assert_eq!((week.header.total_energy_wh, week.header.roots.len()), (10, 4));
+        assert_eq!(week.account_balances["A"].sold_wh, 10);
+        let validators = ValidatorSet::new(vec![key("V")]).unwrap();
+        assert!(week.verify(&validators));
+        let mut bad = week.clone();
+        bad.header.total_energy_wh += 1;
+        assert!(!bad.verify(&validators));
+        let mut bad = week;
+        bad.confirmed_by.approval.votes.clear();
+        assert!(!bad.verify(&validators));
+
+        run_days(&mut chain, 6..=32);
+        assert_eq!(levels(&chain), [0, 1, 0, 0]);
+        let month = chain.period(Level::Month, None).unwrap().unwrap();
+        assert_eq!((month.header.roots.len(), month.header.total_energy_wh), (5, 496));
+        assert_eq!(month.header.until, "2026-02-01");
+        run_days(&mut chain, 33..=366);
+        assert_eq!(levels(&chain), [0, 0, 1, 0]);
+        // The newest checkpoint is that of Friday, 2027-03-26.
+        run_days(&mut chain, 367..=450);
+        assert_eq!((levels(&chain), chain.checkpoints().len()), ([3, 2, 1, 0], 5));
+        let year = chain.period(Level::Year, None).unwrap().unwrap();
+        assert!(year.verify(&validators));
+        assert_eq!((year.header.total_energy_wh, year.header.roots.len()), ((1..=365).sum(), 12));
+        assert_eq!(year.account_balances["A"].sold_wh, (1..=365).sum::<u64>());
+
+        // Nothing is lost, and nothing else is kept.
+        let periods = chain.periods().iter().map(|p| p.total_energy_wh).sum::<u64>();
+        let days = chain.checkpoints().iter().map(|d| d.total_energy_wh).sum::<u64>();
+        assert_eq!(periods + days + 451, chain.state().total_energy_wh);
+        let count = |kind| files(&dir, kind);
+        assert_eq!([count("week_"), count("month_"), count("year_")], [3, 2, 1]);
+        assert_eq!((count("day_"), count("state_")), (chain.checkpoints().len(), 2));
+        assert_eq!(count("hour_"), 1);
+
+        // Others can restart and join from that.
+        let reloaded = open(&dir, false);
+        assert_eq!((reloaded.state(), &reloaded.history), (chain.state(), &chain.history));
+        let mut joined = open(&late, false);
+        let snapshot = chain.snapshot().unwrap().unwrap();
+        let mut bad = snapshot.clone();
+        bad.checkpoint.history.periods[0].total_energy_wh += 1;
+        assert!(matches!(joined.restore(bad), Err(ChainError::InvalidSnapshot(_))));
+        joined.restore(snapshot).unwrap();
+        for day in 451..=530 {
+            let commit = add_at(&mut chain, &at(day * 24 + 12, 0), vec![trade(1)]);
+            joined.append(&commit).unwrap();
+        }
+        assert_eq!(joined.history, chain.history);
+        assert_eq!(open(&late, false).history, chain.history);
+        assert!(joined.period(Level::Month, None).unwrap().unwrap().verify(&validators));
+    }
+
+    #[test]
+    fn a_long_quiet_time_is_rolled_up_at_once() {
+        let dir = TestDir::new();
+        let mut chain = open(&dir, false);
+        run_days(&mut chain, 0..=3);
+        // Two years later. Several levels are rolled up together.
+        run_days(&mut chain, 700..=701);
+        assert_eq!((levels(&chain), chain.checkpoints().len()), ([0, 0, 1, 0], 1));
+        let year = chain.period(Level::Year, None).unwrap().unwrap();
+        assert_eq!((year.header.total_energy_wh, year.account_balances["B"].bought_wh), (10, 10));
+        assert_eq!(open(&dir, false).history, chain.history);
+    }
+
+    #[test]
+    fn ten_years_become_a_decade() {
+        let dir = TestDir::new();
+        let mut chain = open(&dir, false);
+        // One trade in the summer of every year from 2026 on.
+        let run_years = |chain: &mut Blockchain, years: std::ops::RangeInclusive<u64>| {
+            years.for_each(|year| run_days(chain, year * 365 + 200..=year * 365 + 200));
+        };
+        run_years(&mut chain, 0..=10);
+        assert_eq!(levels(&chain), [0, 0, 9, 0]);
+        run_years(&mut chain, 11..=11);
+        assert_eq!((levels(&chain), chain.checkpoints().len()), ([0, 0, 0, 1], 1));
+        let decade = chain.period(Level::Decade, None).unwrap().unwrap();
+        assert!(decade.verify(&ValidatorSet::new(vec![key("V")]).unwrap()));
+        let header = &decade.header;
+        assert_eq!((header.from.as_str(), header.until.as_str()), ("2026-01-01", "2036-01-01"));
+        assert_eq!(header.roots.len(), 10);
+        let energy: u64 = (0..10).map(|year| year * 365 + 201).sum();
+        assert_eq!((header.total_energy_wh, decade.account_balances["A"].sold_wh), (energy, energy));
+        run_years(&mut chain, 12..=21);
+        assert_eq!(levels(&chain), [0, 0, 0, 2]);
+        assert_eq!((files(&dir, "year_"), files(&dir, "decade_")), (0, 2));
+        assert_eq!(open(&dir, false).history, chain.history);
+    }
+
+    /// Takes long: cargo test --release ten_years -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn ten_years_stay_small() {
+        let dir = TestDir::new();
+        let mut chain = open(&dir, false);
+        for day in 0..3660 {
+            run_days(&mut chain, day..=day);
+            if day % 730 == 729 {
+                let sizes = fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().metadata().unwrap().len());
+                let (bytes, count) = sizes.fold((0, 0), |(sum, n), size| (sum + size, n + 1));
+                println!("day {}: {bytes} bytes in {count} files, {:?}", day + 1, levels(&chain));
+                assert!(bytes < 2_000_000);
+            }
+        }
+        let largest = |kind: &str| {
+            let files = fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap());
+            let files = files.filter(|f| f.file_name().to_str().unwrap().starts_with(kind));
+            files.map(|f| f.metadata().unwrap().len()).max()
+        };
+        for kind in ["block_", "hour_", "day_", "week_", "month_", "decade_", "state_"] {
+            println!("largest {kind}: {:?} bytes", largest(kind));
+        }
+        // The first days of 2036 are a week already.
+        assert_eq!(levels(&chain), [1, 0, 0, 1]);
+        assert_eq!(open(&dir, false).history, chain.history);
     }
 }

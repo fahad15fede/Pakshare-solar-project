@@ -19,7 +19,7 @@ use crate::validator::consensus::{
 };
 use crate::crypto::MLDSA;
 use crate::network::{self, Ack, Message, MessageType, Peers};
-use crate::rollup::{DailyCheckpoint, HourlyBlock};
+use crate::rollup::{DailyCheckpoint, HourlyBlock, Level, PeriodCheckpoint};
 use crate::settlement::{Participants, Record, Settlement};
 use crate::storage::StorageError;
 use crate::transaction::Transaction;
@@ -238,6 +238,8 @@ pub enum LedgerRequest {
     Hour(Option<String>),
     /// The day as in its checkpoint, for example 2026-01-31.
     Day(Option<String>),
+    /// A week, month, year or decade by its first day.
+    Period(Level, Option<String>),
 }
 
 /// None if there were no settlements, or it is not over or no longer kept.
@@ -245,6 +247,7 @@ pub enum LedgerRequest {
 pub enum LedgerResponse {
     Hour(Option<HourlyBlock>),
     Day(Option<DailyCheckpoint>),
+    Period(Option<Box<PeriodCheckpoint>>),
 }
 
 /// What a validator knows, for monitoring.
@@ -253,7 +256,9 @@ pub struct StateResponse {
     pub block_count: u64,
     /// Blocks before this one are pruned.
     pub oldest_block: u64,
+    /// Days, and longer times, that are not part of something longer.
     pub checkpoints: usize,
+    pub periods: usize,
     pub tip_hash: String,
     pub pending: usize,
     pub state: ChainState,
@@ -483,6 +488,9 @@ impl Shared {
             LedgerRequest::Day(date) => {
                 chain.daily_checkpoint(date.as_deref()).map(LedgerResponse::Day)
             }
+            LedgerRequest::Period(level, from) => chain
+                .period(level, from.as_deref())
+                .map(|period| LedgerResponse::Period(period.map(Box::new))),
         };
         drop(state);
         Ok(self.message(MessageType::LedgerResponse, &response.map_err(|e| e.to_string())?))
@@ -495,6 +503,7 @@ impl Shared {
             block_count: chain.block_count(),
             oldest_block: chain.oldest_block(),
             checkpoints: chain.checkpoints().len(),
+            periods: chain.periods().len(),
             tip_hash: chain.tip_hash(),
             pending: state.validator.mempool.size(),
             state: chain.state().clone(),

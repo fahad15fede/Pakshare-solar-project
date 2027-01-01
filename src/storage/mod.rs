@@ -2,6 +2,7 @@
 
 pub mod journal;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -12,7 +13,8 @@ use serde::de::DeserializeOwned;
 
 use crate::validator::consensus::Commit;
 use crate::settlement::{Approval, Record};
-use crate::rollup::{Checkpoint, CheckpointHeader, DailyCheckpoint, HourlyBlock};
+use crate::rollup::{Checkpoint, DailyCheckpoint, History, HourlyBlock, Level, PeriodCheckpoint};
+use crate::validator::blockchain::Balance;
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -33,7 +35,7 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-/// Stores settlement blocks, hourly blocks and the parts of daily checkpoints as
+/// Stores settlement blocks, hourly blocks and the checkpoints of longer times as
 /// `<kind>_<number>.json` in one directory.
 #[derive(Clone)]
 pub struct Storage {
@@ -53,8 +55,8 @@ impl Storage {
         self.path("block", height)
     }
 
-    pub fn header_path(&self, height: u64) -> PathBuf {
-        self.path("header", height)
+    pub fn state_path(&self, height: u64) -> PathBuf {
+        self.path("state", height)
     }
 
     /// Hourly blocks are numbered by hours since 1970, all others by height.
@@ -125,30 +127,64 @@ impl Storage {
         Ok(block)
     }
 
-    /// Saves a daily checkpoint. `header` and `day` files are kept forever,
-    /// `state` files only as long as they are needed to start.
+    /// Saves a daily checkpoint: the `day` file is for reading, and the `state` file
+    /// has all that is needed to start from it.
     pub fn save_checkpoint(
         &self,
         checkpoint: &Checkpoint,
         approval: Approval,
     ) -> Result<(), StorageError> {
         let height = checkpoint.header.height;
-        self.save_header(&checkpoint.header)?;
         let mut daily = DailyCheckpoint::from(checkpoint);
         daily.approval = Some(approval);
         write_json(&self.path("day", height), &daily)?;
-        write_json(&self.path("state", height), &checkpoint.state)
+        write_json(&self.state_path(height), checkpoint)
     }
 
-    pub fn save_header(&self, header: &CheckpointHeader) -> Result<(), StorageError> {
-        write_json(&self.header_path(header.height), header)
+    pub fn save_period(&self, period: &PeriodCheckpoint) -> Result<(), StorageError> {
+        write_json(&self.path(period.header.level.name(), period.header.height), period)
+    }
+
+    /// None if this validator was offline at the end of it.
+    pub fn load_period(
+        &self,
+        level: Level,
+        height: u64,
+    ) -> Result<Option<PeriodCheckpoint>, StorageError> {
+        let path = self.path(level.name(), height);
+        let period: Option<PeriodCheckpoint> = read_json(&path)?;
+        if period.as_ref().is_some_and(|period| !period.is_intact()) {
+            return Err(StorageError::InvalidFile {
+                path,
+                reason: "balances do not match their hash".to_string(),
+            });
+        }
+        Ok(period)
+    }
+
+    /// The balances before this block, from any checkpoint that ends there.
+    pub fn balances_at(&self, height: u64) -> Result<Option<BTreeMap<String, Balance>>, StorageError> {
+        if let Some(day) = self.load_daily(height)? {
+            return Ok(Some(day.account_balances));
+        }
+        for level in Level::ALL {
+            if let Some(period) = self.load_period(level, height)? {
+                return Ok(Some(period.account_balances));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Removes the checkpoints that are part of a longer one by now.
+    pub fn remove_rolled_up(&self, history: &History) {
+        self.remove_before("day", history.rolled_up(None) + 1);
+        for level in Level::ALL {
+            self.remove_before(level.name(), history.rolled_up(Some(level)) + 1);
+        }
     }
 
     pub fn load_checkpoint(&self, height: u64) -> Result<Checkpoint, StorageError> {
-        Ok(Checkpoint {
-            header: self.load("header", height)?,
-            state: self.load("state", height)?,
-        })
+        self.load("state", height)
     }
 
     /// None if this validator was offline on that day and only has the header.
@@ -162,15 +198,6 @@ impl Storage {
             });
         }
         Ok(daily)
-    }
-
-    /// The checkpoint headers below this height, oldest first.
-    pub fn load_headers(&self, before: u64) -> Result<Vec<CheckpointHeader>, StorageError> {
-        let heights = self.heights("header")?.into_iter();
-        heights
-            .filter(|height| *height < before)
-            .map(|height| self.load("header", height))
-            .collect()
     }
 
     pub fn block_heights(&self) -> Result<Vec<u64>, StorageError> {

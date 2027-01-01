@@ -84,7 +84,7 @@ impl Default for EnergyConfig {
             price_per_kwh: DEFAULT_PRICE_PER_KWH,
             max_price_per_kwh: DEFAULT_PRICE_PER_KWH,
             keep_trades_for: Duration::from_secs(7 * 24 * 60 * 60),
-            max_archive_bytes: 4_000_000_000,
+            max_archive_bytes: 1_000_000_000,
             retry_after: Duration::from_secs(5),
             ask_interval: Duration::from_secs(1),
             check_interval: Duration::from_secs(10),
